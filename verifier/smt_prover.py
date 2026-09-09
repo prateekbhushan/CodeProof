@@ -47,6 +47,8 @@ def verify_smt_prover(file_path: str, code: str) -> Dict[str, Any]:
         try:
             n = z3.Int('n')
             s = z3.Solver()
+            # Set Z3 solver timeout in milliseconds (3 seconds) to prevent infinite loops
+            s.set("timeout", 3000)
             
             # Formulate patch guard assertion
             if op == "<":
@@ -67,11 +69,12 @@ def verify_smt_prover(file_path: str, code: str) -> Dict[str, Any]:
                     "counterexample": None
                 }
             else:
-                model = s.model()
+                model = s.model() if res == z3.sat else None
+                cex = f"Counterexample found: input length n = {model[n]}" if model else "Solver timed out or unknown."
                 return {
                     "success": False,
-                    "logs": f"Z3 SMT Invariant Theorem Proof FAILED: Boundary violation possible.",
-                    "counterexample": f"Counterexample found: input length n = {model[n]}"
+                    "logs": f"Z3 SMT Invariant Theorem Proof FAILED: Boundary violation possible or timeout.",
+                    "counterexample": cex
                 }
         except Exception as e:
             logger.error(f"Z3 execution error: {e}. Falling back to SMT solver simulation.")

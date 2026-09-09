@@ -63,7 +63,9 @@ def run_apr_engine(
     sink_line: int,
     cwe: str,
     output_path: str = "patch.diff",
-    max_retries: int = 2
+    max_retries: int = 2,
+    skip_dynamic: bool = False,
+    mock: bool = False
 ) -> Dict[str, Any]:
     """
     Closed-loop 4-stage neuro-symbolic APR orchestrator:
@@ -72,7 +74,8 @@ def run_apr_engine(
       Stage 3: Multi-Tier Verification (ASan/UBSan, Semgrep Taint Tracer, Z3 SMT Prover)
       Stage 4: Decision & Self-Repair Feedback Loop (max 2 retries)
     """
-    logger.info(f"Initiating CodeProof Orchestrator for file: {file_path} (Sink line: {sink_line}, CWE: {cwe})")
+    use_skip_dynamic = skip_dynamic or mock
+    logger.info(f"Initiating CodeProof Orchestrator for file: {file_path} (Sink line: {sink_line}, CWE: {cwe}, skip_dynamic={use_skip_dynamic})")
     
     if not os.path.exists(file_path):
         return {"success": False, "error": f"Target file does not exist: {file_path}"}
@@ -113,7 +116,7 @@ def run_apr_engine(
         
         # Stage 3: Multi-Tier Verification Harness
         logger.info("Running dynamic verifier (Clang AddressSanitizer & UBSan)...")
-        sanitizer_res = verify_c_sanitizer(file_path, patched_code)
+        sanitizer_res = verify_c_sanitizer(file_path, patched_code, skip_dynamic=use_skip_dynamic)
         
         logger.info("Running static verifier (Semgrep AST Taint Reachability)...")
         taint_res = verify_taint_tracer(file_path, patched_code)

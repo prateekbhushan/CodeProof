@@ -48,7 +48,19 @@ console = Console(force_terminal=True, color_system="truecolor")
     type=click.Path(writable=True),
     help="Path where the verified patch diff output will be written."
 )
-def main(file: str, sink_line: int, cwe: str, output: str):
+@click.option(
+    "--skip-dynamic",
+    is_flag=True,
+    default=False,
+    help="Bypass dynamic execution/AddressSanitizer compilation while keeping AST slicing, candidate generation, and Z3 SMT verification active."
+)
+@click.option(
+    "--mock",
+    is_flag=True,
+    default=False,
+    help="Alias for --skip-dynamic to run mock/simulated dynamic verification."
+)
+def main(file: str, sink_line: int, cwe: str, output: str, skip_dynamic: bool, mock: bool):
     """
     CodeProof: End-to-end AST-guided neuro-symbolic Automated Program Repair (APR) CLI framework.
     """
@@ -67,6 +79,7 @@ def main(file: str, sink_line: int, cwe: str, output: str):
     table.add_row("Sink Line", str(sink_line))
     table.add_row("Target CWE", cwe)
     table.add_row("Output Diff Path", os.path.abspath(output))
+    table.add_row("Skip Dynamic Verification", str(skip_dynamic or mock))
     
     console.print(table)
     console.print()
@@ -78,7 +91,9 @@ def main(file: str, sink_line: int, cwe: str, output: str):
                 file_path=file,
                 sink_line=sink_line,
                 cwe=cwe,
-                output_path=output
+                output_path=output,
+                skip_dynamic=skip_dynamic,
+                mock=mock
             )
         except Exception as e:
             console.print(Panel(f"Engine crash: {e}", title="Fatal Error", border_style="red"))
