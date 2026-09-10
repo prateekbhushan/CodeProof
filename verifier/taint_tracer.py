@@ -1,4 +1,4 @@
-﻿import os
+import os
 import shutil
 import subprocess
 import tempfile
@@ -42,7 +42,8 @@ def verify_taint_tracer(file_path: str, code: str) -> Dict[str, Any]:
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
                     timeout=2,
                     shell=(os.name == 'nt')
                 )
