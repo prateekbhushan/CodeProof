@@ -1,13 +1,14 @@
 import os
+import re
 import logging
 import difflib
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List, Tuple
 
 from slicer.pdg_slicer import pdg_backward_slice
 from generator.prompt_builder import build_patch_prompt
 from generator.constrained_gen import generate_constrained_patch
 from verifier.c_sanitizer import verify_c_sanitizer
-from verifier.taint_tracer import verify_taint_tracer
+from verifier.taint_tracer import verify_taint_tracer, scan_vulnerabilities
 from verifier.smt_prover import verify_smt_prover
 
 logging.basicConfig(
@@ -16,11 +17,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("CodeProof.Engine")
 
-def apply_patch(original_code: str, patch_code: str, sink_line: int) -> str:
-    """
-    Applies the patch code by replacing the statement at sink_line.
-    Cleans up markdown syntax if produced by LLM.
-    """
+
+def _clean_patch_markdown(patch_code: str) -> str:
+    """Strips markdown code fences if produced by an LLM."""
     clean_patch = patch_code.strip()
     if clean_patch.startswith("```"):
         lines = clean_patch.splitlines()
@@ -29,26 +28,65 @@ def apply_patch(original_code: str, patch_code: str, sink_line: int) -> str:
         if lines and lines[-1].startswith("```"):
             lines = lines[:-1]
         clean_patch = "\n".join(lines).strip()
-        
+    return clean_patch
+
+
+def apply_patch_with_span(
+    original_code: str,
+    patch_code: str,
+    sink_line: int,
+    end_line: Optional[int] = None,
+) -> Tuple[str, Tuple[int, int]]:
+    """
+    Applies patch_code replacing lines [sink_line .. end_line] (1-indexed).
+    Returns (patched_code, (patch_start_line, patch_end_line)).
+    """
+    clean_patch = _clean_patch_markdown(patch_code)
+    had_trailing_nl = original_code.endswith("\n")
     lines = original_code.splitlines()
-    
-    # 1-indexed to 0-indexed adjustment
-    if 0 <= sink_line - 1 < len(lines):
-        orig_line = lines[sink_line - 1]
+
+    start_idx = sink_line - 1
+    end_idx = (end_line - 1) if end_line is not None else start_idx
+    end_idx = max(start_idx, min(end_idx, len(lines) - 1))
+
+    patch_end_line = sink_line
+    if 0 <= start_idx < len(lines):
+        orig_line = lines[start_idx]
         indent = len(orig_line) - len(orig_line.lstrip())
-        indented_patch = []
-        for p_line in clean_patch.splitlines():
-            indented_patch.append(" " * indent + p_line)
-        lines[sink_line - 1] = "\n".join(indented_patch)
-        
-    return "\n".join(lines)
+        indented_patch = [
+            (" " * indent + p_line) if p_line.strip() else ""
+            for p_line in clean_patch.splitlines()
+        ]
+        if indented_patch:
+            lines[start_idx:end_idx + 1] = indented_patch
+            patch_end_line = sink_line + len(indented_patch) - 1
+
+    result = "\n".join(lines)
+    if had_trailing_nl and not result.endswith("\n"):
+        result += "\n"
+    return result, (sink_line, patch_end_line)
+
+
+def apply_patch(
+    original_code: str,
+    patch_code: str,
+    sink_line: int,
+    end_line: Optional[int] = None,
+) -> str:
+    """
+    Applies the patch code by replacing the statement at sink_line.
+    Cleans up markdown syntax if produced by LLM.
+    """
+    patched, _ = apply_patch_with_span(original_code, patch_code, sink_line, end_line=end_line)
+    return patched
+
 
 def generate_git_diff(original_code: str, patched_code: str, file_path: str) -> str:
     """Generates a clean unified Git diff string between original and patched code."""
     file_name = os.path.basename(file_path)
     orig_lines = original_code.splitlines(keepends=True)
     patch_lines = patched_code.splitlines(keepends=True)
-    
+
     diff = difflib.unified_diff(
         orig_lines,
         patch_lines,
@@ -58,115 +96,478 @@ def generate_git_diff(original_code: str, patched_code: str, file_path: str) -> 
     )
     return "".join(diff)
 
-def run_apr_engine(
+
+def _resolve_fixed_output_path(file_path: str, output_path: str, fixed_output_path: Optional[str]) -> str:
+    """Resolves the destination path for --save-fixed (repaired_<filename>)."""
+    if fixed_output_path:
+        return fixed_output_path
+    out_dir = os.path.dirname(os.path.abspath(output_path))
+    base_name = os.path.basename(file_path)
+    return os.path.join(out_dir, f"repaired_{base_name}")
+
+
+def _read_source_file(file_path: str) -> str:
+    """Reads a source file safely with UTF-8 decoding and replacement for invalid bytes."""
+    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def _write_text_file(path: str, content: str) -> None:
+    out_dir = os.path.dirname(os.path.abspath(path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def _relocate_sink_line(code: str, expected_line: int, sink_name: Optional[str]) -> int:
+    """Confirms sink_name at expected_line or locates it in a small local window."""
+    lines = code.splitlines()
+    if not sink_name or not lines:
+        return expected_line
+
+    if 1 <= expected_line <= len(lines) and re.search(rf'\b{re.escape(sink_name)}\s*\(', lines[expected_line - 1]):
+        return expected_line
+
+    for offset in range(1, 5):
+        for candidate in (expected_line + offset, expected_line - offset):
+            if 1 <= candidate <= len(lines) and re.search(rf'\b{re.escape(sink_name)}\s*\(', lines[candidate - 1]):
+                return candidate
+    return expected_line
+
+
+def _repair_sink_in_code(
     file_path: str,
+    code: str,
     sink_line: int,
     cwe: str,
-    output_path: str = "patch.diff",
     max_retries: int = 2,
-    skip_dynamic: bool = False,
-    mock: bool = False
+    use_skip_dynamic: bool = False,
+    end_line: Optional[int] = None,
+    sink_name: Optional[str] = None,
+    function_name: Optional[str] = None,
+    buffer_size: Optional[int] = None,
+    scoped_verification: bool = False,
 ) -> Dict[str, Any]:
     """
-    Closed-loop 4-stage neuro-symbolic APR orchestrator:
-      Stage 1: Backward PDG Slicing
-      Stage 2: Constrained Neural Patch Generation
-      Stage 3: Multi-Tier Verification (ASan/UBSan, Semgrep Taint Tracer, Z3 SMT Prover)
-      Stage 4: Decision & Self-Repair Feedback Loop (max 2 retries)
+    Runs the 4-stage neuro-symbolic APR pipeline on a single sink inside an in-memory code string.
     """
-    use_skip_dynamic = skip_dynamic or mock
-    logger.info(f"Initiating CodeProof Orchestrator for file: {file_path} (Sink line: {sink_line}, CWE: {cwe}, skip_dynamic={use_skip_dynamic})")
-    
-    if not os.path.exists(file_path):
-        return {"success": False, "error": f"Target file does not exist: {file_path}"}
-
-    # Load original code
-    with open(file_path, "r", encoding="utf-8") as f:
-        original_code = f.read()
+    # Check if the sink is already safe before modifying anything
+    if scoped_verification:
+        span = (sink_line, end_line or sink_line)
+        pre_taint = verify_taint_tracer(file_path, code, target_lines=span, use_semgrep=False)
+        pre_smt = verify_smt_prover(file_path, code, target_lines=span, buffer_size=buffer_size, sink_name=sink_name)
+        if pre_taint["success"] and pre_smt["success"]:
+            logger.info(f"Sink at line {sink_line} ({sink_name}) is already safe. Skipping.")
+            return {
+                "success": False,
+                "already_safe": True,
+                "attempts": 0,
+                "verification": {
+                    "sanitizer": {"success": True, "logs": "Already safe"},
+                    "taint_tracer": pre_taint,
+                    "smt_prover": pre_smt,
+                },
+                "error": "Sink is already guarded/safe.",
+            }
 
     # Stage 1: Static Analysis & PDG Slicing
-    logger.info("Stage 1: Computing backward PDG slice...")
-    slice_res = pdg_backward_slice(file_path, sink_line)
+    logger.info(f"Stage 1: Computing backward PDG slice at line {sink_line}...")
+    slice_res = pdg_backward_slice(file_path, sink_line, code=code)
     if not slice_res["success"]:
-        return {"success": False, "error": f"Slicing failed: {slice_res['error']}"}
-        
+        return {
+            "success": False,
+            "already_safe": False,
+            "attempts": 0,
+            "error": f"Slicing failed: {slice_res['error']}",
+            "verification": {},
+        }
+
     slice_code = slice_res["slice_code"]
     logger.info(f"Program slice generated successfully ({len(slice_res['slice_lines'])} lines isolated).")
 
     diagnostics = None
-    
+    last_verif: Dict[str, Any] = {}
+
     # Self-Repair Loop (Stage 4)
     for attempt in range(1, max_retries + 2):
-        logger.info(f"--- Stage 2 & 3: Repair Iteration {attempt} of {max_retries + 1} ---")
-        
-        # Stage 2: Prompt Builder & Constrained Patch Generation
+        logger.info(f"--- Stage 2 & 3: Repair Iteration {attempt} of {max_retries + 1} (line {sink_line}) ---")
+
         prompt = build_patch_prompt(
             file_path=file_path,
-            code=original_code,
+            code=code,
             slice_code=slice_code,
             cwe=cwe,
             sink_line=sink_line,
-            diagnostics=diagnostics
+            diagnostics=diagnostics,
         )
-        
-        patch_candidate = generate_constrained_patch(prompt, file_path, cwe)
+
+        patch_candidate = generate_constrained_patch(
+            prompt,
+            file_path,
+            cwe,
+            code=code,
+            sink_line=sink_line,
+        )
         logger.info(f"Patch candidate generated:\n{patch_candidate}")
-        
-        patched_code = apply_patch(original_code, patch_candidate, sink_line)
-        
-        # Stage 3: Multi-Tier Verification Harness
+
+        patched_code, patch_span = apply_patch_with_span(
+            code,
+            patch_candidate,
+            sink_line,
+            end_line=end_line,
+        )
+
+        target_lines = patch_span if scoped_verification else None
+
         logger.info("Running dynamic verifier (Clang AddressSanitizer & UBSan)...")
-        sanitizer_res = verify_c_sanitizer(file_path, patched_code, skip_dynamic=use_skip_dynamic)
-        
-        logger.info("Running static verifier (Semgrep AST Taint Reachability)...")
-        taint_res = verify_taint_tracer(file_path, patched_code)
-        
+        sanitizer_res = verify_c_sanitizer(
+            file_path,
+            patched_code,
+            skip_dynamic=use_skip_dynamic,
+            target_lines=target_lines,
+            buffer_size=buffer_size,
+            sink_name=sink_name,
+            function_name=function_name,
+        )
+
+        logger.info("Running static verifier (AST Taint Reachability)...")
+        taint_res = verify_taint_tracer(
+            file_path,
+            patched_code,
+            target_lines=target_lines,
+            use_semgrep=(not scoped_verification and cwe.upper() != "CWE-190"),
+        )
+
         logger.info("Running symbolic verifier (Microsoft Z3 SMT Theorem Prover)...")
-        smt_res = verify_smt_prover(file_path, patched_code)
-        
-        passed_all = sanitizer_res["success"] and taint_res["success"] and smt_res["success"]
-        
-        if passed_all:
+        smt_res = verify_smt_prover(
+            file_path,
+            patched_code,
+            target_lines=target_lines,
+            buffer_size=buffer_size,
+            sink_name=sink_name,
+        )
+
+        last_verif = {
+            "sanitizer": sanitizer_res,
+            "taint_tracer": taint_res,
+            "smt_prover": smt_res,
+        }
+
+        if sanitizer_res["success"] and taint_res["success"] and smt_res["success"]:
             logger.info("VERIFICATION SUCCESS! Candidate passed dynamic, static, and symbolic verification.")
-            diff_content = generate_git_diff(original_code, patched_code, file_path)
-            
-            try:
-                out_dir = os.path.dirname(os.path.abspath(output_path))
-                if out_dir:
-                    os.makedirs(out_dir, exist_ok=True)
-                with open(output_path, "w", encoding="utf-8") as f:
-                    f.write(diff_content if diff_content else patched_code)
-                logger.info(f"Verified patch diff written to {output_path}")
-                return {
-                    "success": True,
-                    "output_path": output_path,
-                    "patch": patch_candidate,
-                    "patched_code": patched_code,
-                    "diff": diff_content,
-                    "attempts": attempt,
-                    "verification": {
-                        "sanitizer": sanitizer_res,
-                        "taint_tracer": taint_res,
-                        "smt_prover": smt_res
-                    }
-                }
-            except Exception as e:
-                return {"success": False, "error": f"Failed writing output diff file: {e}"}
-        
-        # Diagnostic Feedback Formulation for Self-Repair Loop
+            return {
+                "success": True,
+                "already_safe": False,
+                "patch": patch_candidate,
+                "patched_code": patched_code,
+                "patch_span": patch_span,
+                "attempts": attempt,
+                "verification": last_verif,
+            }
+
         failure_reasons = []
         if not sanitizer_res["success"]:
             failure_reasons.append(f"[Dynamic ASan/UBSan Error]:\n{sanitizer_res['logs']}")
         if not taint_res["success"]:
-            failure_reasons.append(f"[Semgrep Taint Tracer Error]:\n{taint_res['logs']}")
+            failure_reasons.append(f"[Taint Tracer Error]:\n{taint_res['logs']}")
         if not smt_res["success"]:
             failure_reasons.append(f"[Z3 SMT Invariant Proof Error]:\n{smt_res['logs']}\nCounterexample: {smt_res.get('counterexample')}")
-            
+
         diagnostics = "\n\n".join(failure_reasons)
         logger.warning(f"Attempt {attempt} verification failed. Retrying with feedback diagnostics...")
 
     return {
         "success": False,
+        "already_safe": False,
+        "attempts": max_retries + 1,
         "error": f"Failed to pass all verifications after {max_retries + 1} iterations.",
-        "diagnostics": diagnostics
+        "diagnostics": diagnostics,
+        "verification": last_verif,
+    }
+
+
+def _format_verifier_summary(
+    verif: Dict[str, Any],
+    already_safe: bool = False,
+    skip_dynamic: bool = False,
+) -> str:
+    san = verif.get("sanitizer", {}) if verif else {}
+    is_simulated = skip_dynamic or bool(san.get("simulated"))
+    if already_safe:
+        asan_status = "SIMULATED" if is_simulated else "PASS"
+        return f"Already Safe (ASan: {asan_status} | Taint: PASS | Z3: PASS)"
+    if not verif:
+        return "ASan: N/A | Taint: N/A | Z3: N/A"
+    if san.get("success"):
+        s = "SIMULATED" if is_simulated else "PASS"
+    else:
+        s = "FAIL (SIMULATED)" if is_simulated else "FAIL"
+    t = "PASS" if verif.get("taint_tracer", {}).get("success") else "FAIL"
+    z = "PASS" if verif.get("smt_prover", {}).get("success") else "FAIL"
+    return f"ASan: {s} | Taint: {t} | Z3: {z}"
+
+
+def run_multi_sink_apr_engine(
+    file_path: str,
+    cwe: Optional[str] = None,
+    output_path: str = "patch.diff",
+    max_retries: int = 2,
+    skip_dynamic: bool = False,
+    mock: bool = False,
+    save_fixed: bool = False,
+    fixed_output_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Full-file multi-sink APR orchestrator:
+      1. Runs single-pass AST/TaintTracer scan to detect all vulnerable sinks.
+      2. Maintains working copy in memory and repairs sinks sequentially top-to-bottom
+         with deterministic line-offset tracking.
+      3. Skips and logs sinks that fail verification or are already safe without crashing.
+      4. Exports consolidated patch.diff and optional repaired_<filename>.c.
+    """
+    use_skip_dynamic = skip_dynamic or mock
+    logger.info(f"Initiating CodeProof Full-File Multi-Sink Scan for: {file_path} (skip_dynamic={use_skip_dynamic})")
+
+    if not os.path.isfile(file_path):
+        return {"success": False, "mode": "multi", "error": f"Target file does not exist or is not a regular file: {file_path}"}
+
+    original_code = _read_source_file(file_path)
+
+    # Single-pass AST vulnerability detection
+    detected_sinks = scan_vulnerabilities(original_code, file_path=file_path, cwe_filter=None)
+    logger.info(f"Single-pass AST scan detected {len(detected_sinks)} candidate vulnerable sink(s).")
+
+    working_code = original_code
+    line_offset = 0
+    sink_reports: List[Dict[str, Any]] = []
+    verified_count = 0
+    skipped_count = 0
+
+    for sink in detected_sinks:
+        orig_line = sink["line"]
+        orig_end_line = sink.get("end_line", orig_line)
+        func_name = sink.get("function", "<global>")
+        sink_name = sink.get("sink_name", "")
+        sink_cwe = sink.get("cwe", cwe or "CWE-120")
+        buf_size = sink.get("buffer_size")
+
+        expected_line = orig_line + line_offset
+        current_line = _relocate_sink_line(working_code, expected_line, sink_name)
+        span_len = max(0, orig_end_line - orig_line)
+        current_end_line = current_line + span_len
+
+        logger.info(
+            f"Processing sink '{sink_name}' in {func_name}() "
+            f"(original line {orig_line} -> working line {current_line}, offset={line_offset:+d}, {sink_cwe})"
+        )
+
+        try:
+            prev_line_count = len(working_code.splitlines())
+            sink_res = _repair_sink_in_code(
+                file_path=file_path,
+                code=working_code,
+                sink_line=current_line,
+                cwe=sink_cwe,
+                max_retries=max_retries,
+                use_skip_dynamic=use_skip_dynamic,
+                end_line=current_end_line,
+                sink_name=sink_name,
+                function_name=func_name,
+                buffer_size=buf_size,
+                scoped_verification=True,
+            )
+
+            if sink_res["success"]:
+                working_code = sink_res["patched_code"]
+                new_line_count = len(working_code.splitlines())
+                line_offset += (new_line_count - prev_line_count)
+                verified_count += 1
+
+                sink_reports.append({
+                    "function": func_name,
+                    "original_line": orig_line,
+                    "working_line": current_line,
+                    "sink_name": sink_name,
+                    "cwe": sink_cwe,
+                    "status": "VERIFIED",
+                    "attempts": sink_res["attempts"],
+                    "verification": sink_res["verification"],
+                    "verifier_summary": _format_verifier_summary(
+                        sink_res["verification"],
+                        skip_dynamic=use_skip_dynamic,
+                    ),
+                    "error": None,
+                })
+            else:
+                skipped_count += 1
+                already_safe = sink_res.get("already_safe", False)
+                verif = sink_res.get("verification", {})
+                logger.warning(f"Skipping sink at original line {orig_line} ({sink_name}): {sink_res.get('error')}")
+                sink_reports.append({
+                    "function": func_name,
+                    "original_line": orig_line,
+                    "working_line": current_line,
+                    "sink_name": sink_name,
+                    "cwe": sink_cwe,
+                    "status": "SKIPPED",
+                    "attempts": sink_res.get("attempts", 0),
+                    "verification": verif,
+                    "verifier_summary": _format_verifier_summary(
+                        verif,
+                        already_safe=already_safe,
+                        skip_dynamic=use_skip_dynamic,
+                    ),
+                    "error": sink_res.get("error"),
+                })
+        except Exception as exc:
+            skipped_count += 1
+            logger.error(f"Unexpected error repairing sink at original line {orig_line}: {exc}")
+            sink_reports.append({
+                "function": func_name,
+                "original_line": orig_line,
+                "working_line": current_line,
+                "sink_name": sink_name,
+                "cwe": sink_cwe,
+                "status": "SKIPPED",
+                "attempts": 0,
+                "verification": {},
+                "verifier_summary": "ERROR (Skipped)",
+                "error": str(exc),
+            })
+
+    diff_content = generate_git_diff(original_code, working_code, file_path)
+
+    try:
+        _write_text_file(output_path, diff_content)
+        logger.info(f"Consolidated unified patch diff written to {output_path}")
+    except Exception as e:
+        return {"success": False, "mode": "multi", "error": f"Failed writing output diff file: {e}"}
+
+    written_fixed_path: Optional[str] = None
+    if save_fixed or fixed_output_path:
+        written_fixed_path = _resolve_fixed_output_path(file_path, output_path, fixed_output_path)
+        try:
+            _write_text_file(written_fixed_path, working_code)
+            logger.info(f"Repaired C source file written to {written_fixed_path}")
+        except Exception as e:
+            return {"success": False, "mode": "multi", "error": f"Failed writing repaired source file: {e}"}
+
+    overall_success = (len(detected_sinks) == 0) or (verified_count > 0)
+    return {
+        "success": overall_success,
+        "mode": "multi",
+        "skip_dynamic": use_skip_dynamic,
+        "output_path": output_path,
+        "fixed_output_path": written_fixed_path,
+        "patched_code": working_code,
+        "diff": diff_content,
+        "total_detected": len(detected_sinks),
+        "verified_count": verified_count,
+        "skipped_count": skipped_count,
+        "sinks": sink_reports,
+    }
+
+
+def run_apr_engine(
+    file_path: str,
+    sink_line: Optional[int] = None,
+    cwe: str = "CWE-120",
+    output_path: str = "patch.diff",
+    max_retries: int = 2,
+    skip_dynamic: bool = False,
+    mock: bool = False,
+    save_fixed: bool = False,
+    fixed_output_path: Optional[str] = None,
+    lang: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Closed-loop 4-stage neuro-symbolic APR orchestrator:
+      - Routes non-C targets (or explicit --lang) to registered language adapters.
+      - When sink_line is provided: single-sink repair mode.
+      - When sink_line is None: full-file scan + sequential multi-sink repair mode.
+    """
+    from adapters import get_adapter
+
+    try:
+        adapter = get_adapter(file_path, explicit_lang=lang)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
+
+    if adapter.language != "c":
+        return adapter.run(
+            file_path=file_path,
+            sink_line=sink_line,
+            cwe=cwe,
+            output_path=output_path,
+            skip_dynamic=skip_dynamic,
+            mock=mock,
+            save_fixed=save_fixed,
+            fixed_output_path=fixed_output_path,
+        )
+
+    if sink_line is None:
+        return run_multi_sink_apr_engine(
+            file_path=file_path,
+            cwe=cwe,
+            output_path=output_path,
+            max_retries=max_retries,
+            skip_dynamic=skip_dynamic,
+            mock=mock,
+            save_fixed=save_fixed,
+            fixed_output_path=fixed_output_path,
+        )
+
+    use_skip_dynamic = skip_dynamic or mock
+    logger.info(f"Initiating CodeProof Orchestrator for file: {file_path} (Sink line: {sink_line}, CWE: {cwe}, skip_dynamic={use_skip_dynamic})")
+
+    if not os.path.isfile(file_path):
+        return {"success": False, "error": f"Target file does not exist or is not a regular file: {file_path}"}
+
+    original_code = _read_source_file(file_path)
+
+    res = _repair_sink_in_code(
+        file_path=file_path,
+        code=original_code,
+        sink_line=sink_line,
+        cwe=cwe,
+        max_retries=max_retries,
+        use_skip_dynamic=use_skip_dynamic,
+        scoped_verification=False,
+    )
+
+    if res.get("success"):
+        patched_code = res["patched_code"]
+        diff_content = generate_git_diff(original_code, patched_code, file_path)
+        try:
+            _write_text_file(output_path, diff_content if diff_content else patched_code)
+            logger.info(f"Verified patch diff written to {output_path}")
+
+            written_fixed_path: Optional[str] = None
+            if save_fixed or fixed_output_path:
+                written_fixed_path = _resolve_fixed_output_path(file_path, output_path, fixed_output_path)
+                _write_text_file(written_fixed_path, patched_code)
+                logger.info(f"Repaired C source file written to {written_fixed_path}")
+
+            return {
+                "success": True,
+                "mode": "single",
+                "skip_dynamic": use_skip_dynamic,
+                "output_path": output_path,
+                "fixed_output_path": written_fixed_path,
+                "patch": res["patch"],
+                "patched_code": patched_code,
+                "diff": diff_content,
+                "attempts": res["attempts"],
+                "verification": res["verification"],
+            }
+        except Exception as e:
+            return {"success": False, "error": f"Failed writing output diff file: {e}"}
+
+    return {
+        "success": False,
+        "mode": "single",
+        "error": res.get("error", f"Failed to pass all verifications after {max_retries + 1} iterations."),
+        "diagnostics": res.get("diagnostics"),
+        "verification": res.get("verification", {}),
     }

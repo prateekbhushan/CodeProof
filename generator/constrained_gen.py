@@ -1,22 +1,26 @@
 import os
 import re
 import logging
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, List, Tuple
+
+from slicer.ast_parser import parse_code, HAS_TREE_SITTER
+from verifier.taint_tracer import (
+    _extract_macros,
+    _extract_buffer_sizes,
+    _extract_function_buffers_and_aliases,
+    _lookup_dest_buffer,
+    _split_c_args,
+    UNSAFE_CWE120_SINKS,
+)
 
 logger = logging.getLogger("CodeProof.Generator.ConstrainedGen")
 
-# Environment flag to opt-in to heavy GPU model download
 CODEPROOF_RUN_LLM = os.environ.get("CODEPROOF_RUN_LLM", "0") == "1"
+_CACHED_LLM: Optional[Tuple[Any, Any]] = None
 
-# Pure-Python Context-Free Grammar (CFG) regex patterns for C patch validation
-C_CFG_PATTERNS = [
-    r"^\s*if\s*\([^)]+\)\s*\{[^}]*\}\s*(else\s*\{[^}]*\})?\s*$",  # Guarded block
-    r"^\s*(strncpy|memcpy|snprintf|fgets)\s*\([^;]+\);\s*$",       # Safe function call
-    r"^\s*if\s*\([^)]+\)\s*return\s*[^;]*;\s*$",                    # Guarded return
-]
 
 def validate_cfg_grammar(patch_code: str) -> bool:
-    """Pure-Python CFG logit-masking/regex validator to ensure syntactically valid C patches."""
+    """Validates synthesized C patch syntax using tree-sitter-c AST parsing."""
     clean_patch = patch_code.strip()
     if clean_patch.startswith("```"):
         lines = clean_patch.splitlines()
@@ -25,110 +29,551 @@ def validate_cfg_grammar(patch_code: str) -> bool:
         if lines and lines[-1].startswith("```"):
             lines = lines[:-1]
         clean_patch = "\n".join(lines).strip()
-        
-    for pattern in C_CFG_PATTERNS:
-        if re.match(pattern, clean_patch, re.DOTALL):
-            return True
-    # If basic C statement structure is matched, accept
-    if ";" in clean_patch or "{" in clean_patch:
-        return True
-    return False
+
+    if not clean_patch:
+        return False
+
+    if HAS_TREE_SITTER:
+        try:
+            import tree_sitter
+            import tree_sitter_c
+
+            language = tree_sitter.Language(tree_sitter_c.language())
+            parser = tree_sitter.Parser(language)
+            wrapped = f"void __codeproof_syntax_check(void) {{\n{clean_patch}\n}}\n"
+            tree = parser.parse(bytes(wrapped, "utf8"))
+            return not tree.root_node.has_error
+        except Exception as e:
+            logger.warning(f"Tree-sitter syntax check failed ({e}), using structural fallback.")
+
+    return ";" in clean_patch or "{" in clean_patch
+
 
 def load_quantized_llm_pipeline(model_id: str = "Qwen/Qwen2.5-Coder-7B-Instruct"):
-    """
-    Sets up local inference harness for Qwen/Qwen2.5-Coder-7B-Instruct using
-    bitsandbytes 4-bit quantization (NF4) and HuggingFace Transformers.
-    """
+    """Optional local inference loader when CODEPROOF_RUN_LLM=1."""
+    global _CACHED_LLM
+    if _CACHED_LLM is not None:
+        return _CACHED_LLM
+
     try:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-        
+
         bnb_config = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch.float16,
-            bnb_4bit_use_double_quant=True
+            bnb_4bit_use_double_quant=True,
         )
-        
         tokenizer = AutoTokenizer.from_pretrained(model_id)
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             quantization_config=bnb_config,
-            device_map="auto"
+            device_map="auto",
         )
+        _CACHED_LLM = (tokenizer, model)
         return tokenizer, model
     except Exception as e:
         logger.error(f"Failed to load quantized LLM pipeline ({model_id}): {e}")
         return None, None
 
+
 def generate_quantized_patch(prompt: str, tokenizer, model) -> Optional[str]:
-    """Generates patch using loaded 4-bit quantized LLM model."""
+    """Generates patch using loaded quantized model when explicitly enabled."""
     try:
         import torch
+
         inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
         with torch.no_grad():
             outputs = model.generate(
                 **inputs,
                 max_new_tokens=150,
                 temperature=0.2,
-                do_sample=False
+                do_sample=False,
             )
-        generated_text = tokenizer.decode(outputs[0][inputs.input_ids.shape[1]:], skip_special_tokens=True)
-        return generated_text
+        return tokenizer.decode(outputs[0][inputs.input_ids.shape[1]:], skip_special_tokens=True)
     except Exception as e:
         logger.error(f"LLM inference error: {e}")
         return None
 
-def pure_python_cfg_fallback_generator(file_path: str, code: str, cwe: str) -> str:
-    """
-    Pure-Python CFG logit-masking and regex-validator fallback generator.
-    Parses code context and generates mathematically verified bounds checks.
-    """
-    # Check for CWE-120 / strcpy pattern
-    if "strcpy" in code:
-        # Match buffer size if declared (e.g. char buffer[10])
-        buf_match = re.search(r'char\s+(\w+)\s*\[\s*(\d+)\s*\]', code)
-        if buf_match:
-            buf_name = buf_match.group(1)
-            buf_size = int(buf_match.group(2))
+
+def _extract_struct_field_sizes(code: str, macros: Dict[str, int]) -> Dict[str, int]:
+    """Extracts char/byte array capacities declared inside C struct definitions."""
+    field_sizes: Dict[str, int] = {}
+    for struct_m in re.finditer(r'\bstruct\b[^{;]*\{([^}]*)\}', code, re.DOTALL):
+        body = struct_m.group(1)
+        field_sizes.update(_extract_buffer_sizes(body, macros))
+    return field_sizes
+
+
+def _resolve_target_capacity(
+    target_expr: str,
+    func_buffers: Dict[str, int],
+    struct_fields: Dict[str, int],
+    func_aliases: Optional[Dict[str, str]] = None,
+) -> Optional[int]:
+    """Resolves buffer capacity for a local/global variable, local alias, or struct field."""
+    _, cap = _lookup_dest_buffer(target_expr, func_buffers, struct_fields, func_aliases)
+    return cap
+
+
+def _get_enclosing_function_details(code: str, sink_line: Optional[int]) -> Tuple[str, str, int]:
+    """Returns (function_scope_code, matching_return_statement, function_start_line)."""
+    if sink_line is None:
+        return code, "return;", 1
+
+    try:
+        root = parse_code(code)
+        for child in root.children:
+            if child.type_name == "function_definition" and child.start_line <= sink_line <= child.end_line:
+                header = child.text.splitlines()[0] if child.text else ""
+                ret_part = re.sub(r'[A-Za-z_]\w*\s*\(.*', '', header).strip()
+                if "*" in ret_part:
+                    ret_stmt = "return NULL;"
+                elif re.search(r'\bvoid\b', ret_part):
+                    ret_stmt = "return;"
+                elif re.search(r'\b(?:size_t|unsigned)\b', ret_part):
+                    ret_stmt = "return 0;"
+                elif ret_part:
+                    ret_stmt = "return -1;"
+                else:
+                    ret_stmt = "return;"
+                return child.text, ret_stmt, child.start_line
+    except Exception:
+        pass
+
+    return code, "return;", 1
+
+
+def _get_enclosing_function_context(code: str, sink_line: Optional[int]) -> Tuple[str, str]:
+    """Returns (function_scope_code, matching_return_statement) for the function enclosing sink_line."""
+    func_code, ret_stmt, _ = _get_enclosing_function_details(code, sink_line)
+    return func_code, ret_stmt
+
+
+def _find_call_span(text: str, pattern: re.Pattern) -> Optional[Tuple[str, int, int, str]]:
+    """Finds a call matching `pattern` (ending at '(') and returns (name, start, close_idx, args_text)."""
+    m = pattern.search(text)
+    if not m:
+        return None
+    open_idx = m.end() - 1
+    depth = 0
+    in_str: Optional[str] = None
+    escape = False
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_str is not None:
+            escape = True
+            continue
+        if ch in ('"', "'"):
+            if in_str == ch:
+                in_str = None
+            elif in_str is None:
+                in_str = ch
+            continue
+        if in_str is not None:
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return m.group(1), m.start(), i, text[open_idx + 1:i]
+    return None
+
+
+def _extract_sink_call_at_line(code: str, sink_line: Optional[int]) -> Tuple[Optional[str], List[str]]:
+    """Extracts the unsafe sink function name and arguments at sink_line."""
+    lines = code.splitlines()
+    sink_names = sorted(UNSAFE_CWE120_SINKS | {"printf", "malloc", "calloc"})
+    pattern = re.compile(r'\b(' + "|".join(sink_names) + r')\s*\(')
+
+    if sink_line is not None and 1 <= sink_line <= len(lines):
+        stmt_lines = []
+        for i in range(sink_line - 1, min(len(lines), sink_line + 4)):
+            stmt_lines.append(lines[i].strip())
+            if ";" in lines[i]:
+                break
+        clean_text = re.sub(r'//.*', '', " ".join(stmt_lines))
+        span = _find_call_span(clean_text, pattern)
+        if span:
+            return span[0], _split_c_args(span[3])
+
+    for line in lines:
+        clean_line = re.sub(r'//.*', '', line.strip())
+        span = _find_call_span(clean_line, pattern)
+        if span:
+            return span[0], _split_c_args(span[3])
+
+    return None, []
+
+
+def _strip_outer_c_parens(expr: str) -> str:
+    s = expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    wraps = False
+                    break
+        if wraps and depth == 0:
+            s = s[1:-1].strip()
         else:
-            buf_name = "buffer"
-            buf_size = 10
-            
-        # Match source variable from strcpy(buffer, str)
-        strcpy_match = re.search(r'strcpy\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)', code)
-        if strcpy_match:
-            dest_var = strcpy_match.group(1)
-            src_var = strcpy_match.group(2)
+            break
+    return s
+
+
+def _split_c_top_level(expr: str, target_op: str) -> List[str]:
+    """Splits a C expression on top-level `target_op` (`+` or `*`)."""
+    s = _strip_outer_c_parens(expr)
+    parts: List[str] = []
+    depth = 0
+    start = 0
+    in_str: Optional[str] = None
+    for i, ch in enumerate(s):
+        if ch in ('"', "'"):
+            in_str = None if in_str == ch else (ch if in_str is None else in_str)
+            continue
+        if in_str is not None:
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and ch == target_op:
+            prev_ch = s[:i].rstrip()[-1:] if s[:i].strip() else ""
+            if prev_ch and prev_ch not in "(+-*/%<>=!&|":
+                parts.append(s[start:i].strip())
+                start = i + 1
+    parts.append(s[start:].strip())
+    return parts if len(parts) > 1 else [s]
+
+
+def _is_known_positive_factor(expr: str) -> bool:
+    s = _strip_outer_c_parens(expr)
+    if s.startswith("sizeof"):
+        return True
+    m_num = re.match(r'^(\d+)[uUlL]*$', s)
+    return bool(m_num and int(m_num.group(1)) > 0)
+
+
+def _collect_cwe190_guard_clauses(expr: str, max_const: str, clauses: List[str]) -> str:
+    """Appends overflow-check clauses for `+` and `*` subexpressions and returns sanitized expr."""
+    s = _strip_outer_c_parens(expr)
+    add_parts = _split_c_top_level(s, "+")
+    if len(add_parts) > 1:
+        sanitized_terms = [_collect_cwe190_guard_clauses(p, max_const, clauses) for p in add_parts]
+        acc = sanitized_terms[0]
+        for term in sanitized_terms[1:]:
+            acc_fmt = f"({acc})" if any(op in acc for op in ("+", "*")) else acc
+            term_fmt = f"({term})" if any(op in term for op in ("+", "*")) else term
+            clauses.append(f"{acc_fmt} > {max_const} - {term_fmt}")
+            acc = f"{acc_fmt} + {term_fmt}"
+        return f"({s})"
+
+    mul_parts = _split_c_top_level(s, "*")
+    if len(mul_parts) > 1:
+        sanitized_factors = [_collect_cwe190_guard_clauses(p, max_const, clauses) for p in mul_parts]
+        acc = sanitized_factors[0]
+        for factor in sanitized_factors[1:]:
+            if _is_known_positive_factor(factor):
+                clauses.append(f"{acc} > {max_const} / {factor}")
+            elif _is_known_positive_factor(acc):
+                clauses.append(f"{factor} > {max_const} / {acc}")
+            else:
+                clauses.append(f"({factor} != 0 && {acc} > {max_const} / {factor})")
+            acc = f"({acc} * {factor})"
+        return f"({s})"
+
+    return s
+
+
+def _synthesize_cwe190_patch(
+    code: str,
+    orig_stmt: Optional[str],
+    sink_name: str,
+    args: List[str],
+    ret_stmt: str,
+) -> Optional[str]:
+    """Builds a deterministic pre-allocation overflow guard for malloc/calloc."""
+    if not orig_stmt:
+        return None
+    max_const = "SIZE_MAX" if ("stdint.h" in code or "SIZE_MAX" in code) else "((size_t)-1)"
+
+    # If declaration uses sizeof(*var), replace with sizeof(pointee_type) in guard so var is in scope
+    pointee_repls: Dict[str, str] = {}
+    m_decl = re.match(r'^([A-Za-z_][\w\s]*?)\s*\*+\s*([A-Za-z_]\w*)\s*=', orig_stmt)
+    if m_decl:
+        ptype = re.sub(r'\s+', ' ', m_decl.group(1).strip())
+        pvar = m_decl.group(2)
+        pointee_repls[pvar] = ptype
+
+    def _rewrite_sizeof_star(text: str) -> str:
+        res = text
+        for pvar, ptype in pointee_repls.items():
+            res = re.sub(rf'\bsizeof\s*\(\s*\*\s*{re.escape(pvar)}\s*\)', f"sizeof({ptype})", res)
+        return res
+
+    clauses: List[str] = []
+    if sink_name == "malloc" and len(args) == 1:
+        _collect_cwe190_guard_clauses(_rewrite_sizeof_star(args[0]), max_const, clauses)
+    elif sink_name == "calloc" and len(args) == 2:
+        a_s = _collect_cwe190_guard_clauses(_rewrite_sizeof_star(args[0]), max_const, clauses)
+        b_s = _collect_cwe190_guard_clauses(_rewrite_sizeof_star(args[1]), max_const, clauses)
+        if _is_known_positive_factor(b_s):
+            clauses.append(f"{a_s} > {max_const} / {b_s}")
+        elif _is_known_positive_factor(a_s):
+            clauses.append(f"{b_s} > {max_const} / {a_s}")
         else:
-            dest_var = buf_name
-            src_var = "str"
+            clauses.append(f"({b_s} != 0 && {a_s} > {max_const} / {b_s})")
+    else:
+        return None
 
-        safe_patch = f"""if (strlen({src_var}) < {buf_size}) {{
-        strcpy({dest_var}, {src_var});
-    }} else {{
-        fprintf(stderr, "Buffer overflow prevented\\n");
-        return;
-    }}"""
-        return safe_patch
+    if not clauses:
+        return None
 
-    # Generic safe fallback patch
-    return "/* Safe remediation patch applied */"
+    guard_cond = " || ".join(clauses)
+    return (
+        f"if ({guard_cond}) {{\n"
+        f'    fprintf(stderr, "Integer overflow prevented\\n");\n'
+        f"    {ret_stmt}\n"
+        f"}}\n"
+        f"{orig_stmt}"
+    )
 
-def generate_constrained_patch(prompt: str, file_path: str, cwe: str) -> str:
-    """
-    Main entry point for constrained neural patch generation.
-    Supports 4-bit quantized Qwen2.5-Coder model with pure-Python CFG logit masking fallback.
-    """
+
+def _synthesize_bounded_scanf(
+    sink_name: str,
+    args: List[str],
+    func_buffers: Dict[str, int],
+    struct_fields: Dict[str, int],
+    orig_stmt: Optional[str],
+    func_aliases: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    """Rewrites every unbounded %s specifier in scanf/sscanf/fscanf using each destination's capacity."""
+    fmt_idx = 0 if sink_name == "scanf" else 1
+    if len(args) <= fmt_idx + 1:
+        return None
+
+    fmt_str = args[fmt_idx]
+    conv_idx = 0
+    replaced_any = False
+
+    def _replace_spec(match: re.Match) -> str:
+        nonlocal conv_idx, replaced_any
+        full_spec = match.group(0)
+        spec_body = match.group(1)
+        if spec_body == "%" or spec_body.startswith("*"):
+            return full_spec
+
+        arg_pos = fmt_idx + 1 + conv_idx
+        conv_idx += 1
+
+        if spec_body in ("s", "ls") and arg_pos < len(args):
+            cap = _resolve_target_capacity(args[arg_pos], func_buffers, struct_fields, func_aliases)
+            if cap is not None and cap > 1:
+                replaced_any = True
+                prefix = "l" if spec_body == "ls" else ""
+                return f"%{cap - 1}{prefix}s"
+        return full_spec
+
+    new_fmt = re.sub(
+        r'%(%|\*?[0-9]*[hlLzjt]*[diuoxXfFeEgGaAcspn\[\]])',
+        _replace_spec,
+        fmt_str,
+    )
+
+    if not replaced_any or re.search(r'%(?!\d)l?s', new_fmt):
+        return None
+
+    new_args = list(args)
+    new_args[fmt_idx] = new_fmt
+    repaired_call = f"{sink_name}({', '.join(new_args)})"
+    if orig_stmt:
+        span = _find_call_span(orig_stmt, re.compile(rf'\b({re.escape(sink_name)})\s*\('))
+        if span is not None:
+            _, call_start, call_end, _ = span
+            return orig_stmt[:call_start] + repaired_call + orig_stmt[call_end + 1:]
+    return f"{repaired_call};"
+
+
+def pure_python_cfg_fallback_generator(
+    file_path: str,
+    code: str,
+    cwe: str,
+    sink_line: Optional[int] = None,
+) -> str:
+    """Deterministic AST-guided C patch synthesizer with tree-sitter syntax validation."""
+    macros = _extract_macros(code)
+    global_buffers = _extract_buffer_sizes(code, macros)
+    struct_fields = _extract_struct_field_sizes(code, macros)
+    func_code, ret_stmt, func_start_line = _get_enclosing_function_details(code, sink_line)
+    rel_line = max(1, (sink_line or func_start_line) - func_start_line + 1) if sink_line is not None else None
+    func_buffers, func_aliases = _extract_function_buffers_and_aliases(
+        func_code,
+        macros,
+        base_buffers=global_buffers,
+        max_rel_line=rel_line,
+    )
+
+    lines = code.splitlines()
+    orig_stmt = lines[sink_line - 1].strip() if (sink_line is not None and 1 <= sink_line <= len(lines)) else None
+
+    # CWE-416 Use-After-Free remediation
+    if cwe.upper() == "CWE-416" and orig_stmt:
+        m_free = re.match(r'^free\s*\(\s*([A-Za-z_]\w*)\s*\)\s*;', orig_stmt)
+        if m_free:
+            ptr = m_free.group(1)
+            return f"free({ptr});\n{ptr} = NULL;"
+        stmt_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', orig_stmt)
+        m_ptr = re.search(
+            r'(?:\*\s*([A-Za-z_]\w*)\b|\b([A-Za-z_]\w*)\s*->|\b([A-Za-z_]\w*)\s*\[|\b(?:printf|fprintf|strcpy|memcpy|puts|strlen)\s*\([^;]*?\b([A-Za-z_]\w*)\b)',
+            stmt_no_strings,
+        )
+        if m_ptr:
+            ptr = next(g for g in m_ptr.groups() if g)
+            return (
+                f"if ({ptr} != NULL) {{\n"
+                f"    {orig_stmt}\n"
+                f"}} else {{\n"
+                f'    fprintf(stderr, "Use-after-free prevented\\n");\n'
+                f"    {ret_stmt}\n"
+                f"}}"
+            )
+    sink_name, args = _extract_sink_call_at_line(code, sink_line)
+
+    # CWE-190 Integer overflow remediation for malloc/calloc
+    if sink_name in ("malloc", "calloc") and cwe.upper() in ("CWE-190", "ALL"):
+        cwe190_patch = _synthesize_cwe190_patch(code, orig_stmt, sink_name, args, ret_stmt)
+        if cwe190_patch:
+            return cwe190_patch
+
+    # CWE-134 Format-string remediation
+    if sink_name == "printf" and len(args) == 1 and cwe.upper() in ("CWE-134", "ALL"):
+        return f'printf("%s", {args[0].strip()});'
+
+    if sink_name and args:
+        if sink_name in ("scanf", "sscanf", "fscanf"):
+            bounded_scanf = _synthesize_bounded_scanf(sink_name, args, func_buffers, struct_fields, orig_stmt, func_aliases)
+            return bounded_scanf or orig_stmt or f"/* Unresolvable scanf buffer capacity */"
+
+        dest_raw = args[0].strip()
+        dest_match = re.match(r'^([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)$', dest_raw)
+        dest_expr = dest_match.group(1) if dest_match else None
+
+        if dest_expr is None or dest_expr == "NULL":
+            return orig_stmt or f"/* Unresolvable destination buffer for {sink_name} */"
+
+        buf_size = _resolve_target_capacity(dest_expr, func_buffers, struct_fields, func_aliases)
+        if buf_size is None:
+            return orig_stmt or f"/* Unknown buffer capacity for {dest_expr} in {sink_name} */"
+
+        if sink_name in ("strcpy", "wcscpy") and len(args) >= 2:
+            src_var = args[1].strip()
+            if src_var.isdigit() or src_var == "NULL":
+                return orig_stmt or f"/* Invalid source argument {src_var} for {sink_name} */"
+            len_fn = "wcslen" if sink_name == "wcscpy" else "strlen"
+            return (
+                f"if ({len_fn}({src_var}) < {buf_size}) {{\n"
+                f"    {sink_name}({dest_expr}, {src_var});\n"
+                f"}} else {{\n"
+                f'    fprintf(stderr, "Buffer overflow prevented\\n");\n'
+                f"    {ret_stmt}\n"
+                f"}}"
+            )
+
+        if sink_name in ("strcat", "wcscat") and len(args) >= 2:
+            src_var = args[1].strip()
+            if src_var.isdigit() or src_var == "NULL":
+                return orig_stmt or f"/* Invalid source argument {src_var} for {sink_name} */"
+            len_fn = "wcslen" if sink_name == "wcscat" else "strlen"
+            return (
+                f"if ({len_fn}({dest_expr}) + {len_fn}({src_var}) < {buf_size}) {{\n"
+                f"    {sink_name}({dest_expr}, {src_var});\n"
+                f"}} else {{\n"
+                f'    fprintf(stderr, "Buffer overflow prevented\\n");\n'
+                f"    {ret_stmt}\n"
+                f"}}"
+            )
+
+        if sink_name == "sprintf" and len(args) >= 2:
+            rest = ", ".join(args[1:])
+            return f"snprintf({dest_expr}, {buf_size}, {rest});"
+
+        if sink_name == "vsprintf" and len(args) >= 3:
+            return f"vsnprintf({dest_expr}, {buf_size}, {args[1].strip()}, {args[2].strip()});"
+
+        if sink_name == "gets" and len(args) >= 1:
+            return f"fgets({dest_expr}, {buf_size}, stdin);"
+
+        if sink_name in ("memcpy", "memmove") and len(args) >= 3:
+            src_var = args[1].strip()
+            count_expr = args[2].strip()
+            return (
+                f"if ({count_expr} <= {buf_size}) {{\n"
+                f"    {sink_name}({dest_expr}, {src_var}, {count_expr});\n"
+                f"}} else {{\n"
+                f'    fprintf(stderr, "Buffer overflow prevented\\n");\n'
+                f"    {ret_stmt}\n"
+                f"}}"
+            )
+
+    return orig_stmt or "/* Safe remediation patch applied */"
+
+
+def _validate_patched_code_syntax(code: str, patch_code: str, sink_line: Optional[int]) -> bool:
+    """Validates a line/header patch in enclosing C context using tree-sitter-c."""
+    if sink_line is None or not HAS_TREE_SITTER:
+        return False
+    lines = code.splitlines()
+    idx = sink_line - 1
+    if not (0 <= idx < len(lines)):
+        return False
+    patched_lines = list(lines)
+    patched_lines[idx] = patch_code
+    patched_source = "\n".join(patched_lines)
+    try:
+        import tree_sitter
+        import tree_sitter_c
+
+        language = tree_sitter.Language(tree_sitter_c.language())
+        parser = tree_sitter.Parser(language)
+        tree = parser.parse(bytes(patched_source, "utf8"))
+        return not tree.root_node.has_error
+    except Exception:
+        return False
+
+
+def generate_constrained_patch(
+    prompt: str,
+    file_path: str,
+    cwe: str,
+    code: Optional[str] = None,
+    sink_line: Optional[int] = None,
+) -> str:
+    """Synthesizes a grammar-constrained C patch and validates its AST syntax."""
     if CODEPROOF_RUN_LLM:
-        logger.info("Attempting quantized Qwen2.5-Coder-7B-Instruct inference...")
+        logger.info("Attempting quantized model inference...")
         tokenizer, model = load_quantized_llm_pipeline()
         if tokenizer and model:
             candidate = generate_quantized_patch(prompt, tokenizer, model)
             if candidate and validate_cfg_grammar(candidate):
                 return candidate
 
-    logger.info("Using pure-Python CFG logit-masking / rule-based fallback generator.")
-    with open(file_path, "r", encoding="utf-8") as f:
-        code = f.read()
-    return pure_python_cfg_fallback_generator(file_path, code, cwe)
+    logger.info("Synthesizing grammar-constrained C patch via AST analyzer.")
+    if code is None:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            code = f.read()
+
+    patch = pure_python_cfg_fallback_generator(file_path, code, cwe, sink_line=sink_line)
+    if not validate_cfg_grammar(patch) and not _validate_patched_code_syntax(code, patch, sink_line):
+        logger.warning("Generated candidate failed tree-sitter C syntax check.")
+    return patch

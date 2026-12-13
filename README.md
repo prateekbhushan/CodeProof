@@ -1,102 +1,87 @@
-# CodeProof 🛡️
+# CodeProof
 
-**CodeProof** is an end-to-end AST-guided neuro-symbolic Automated Program Repair (APR) and vulnerability remediation CLI framework built in Python.
+CodeProof is an AST-guided neuro-symbolic Automated Program Repair (APR) and vulnerability remediation CLI framework. It combines `tree-sitter` AST parsing, `networkx` Program Dependence Graph (PDG) backward slicing, constrained patch synthesis, and multi-tier verification (Clang ASan/UBSan, Semgrep/AST taint reachability, and Z3 SMT boundary proofs).
 
-It combines multi-language AST parsing, NetworkX Program Dependence Graph (PDG) backward slicing, quantized neural LLM patch generation, and multi-tier symbolic verification (AddressSanitizer dynamic execution, Semgrep AST taint analysis, and Z3 SMT boundary invariant theorem proving).
+## 4-Stage Pipeline
 
----
+1. **AST & PDG Slicing (`slicer/`)**: Parses C source with `tree-sitter-c` (with line-based fallback), builds a `networkx` Program Dependence Graph, and extracts backward slices around vulnerable sinks.
+2. **Constrained Synthesis (`generator/`)**: Generates grammar-constrained patches using AST context and buffer-capacity resolution, validated with `tree-sitter-c` syntax checks. Optionally supports quantized `Qwen/Qwen2.5-Coder-7B-Instruct` generation when `CODEPROOF_RUN_LLM=1`.
+3. **Multi-Tier Verification (`verifier/`)**:
+   - **Dynamic Sanitizer (`c_sanitizer.py`)**: Compiles and runs `-fsanitize=address,undefined` via Docker (`clang:latest`) or host `clang`/`gcc`, or runs bounded simulation (`ASan: SIMULATED`) when `--skip-dynamic` / `--mock` is set or no compiler/entry point is available.
+   - **Static Taint Tracer (`taint_tracer.py`)**: Confirms unguarded sink reachability is eliminated using Semgrep (when responsive) and the single-pass AST scanner.
+   - **Symbolic Prover (`smt_prover.py`)**: Translates buffer guards, bounded calls, and allocation arithmetic into `z3-solver` constraints to prove bounds safety and reject off-by-one or integer-overflow bugs.
+4. **Unified Diff Preview & Overwrite Gate (`engine.py`, `cli/main.py`)**: Writes a unified diff (`patch.diff` by default), optionally writes a repaired copy (`--save-fixed` / `--repaired-out`), optionally opens a side-by-side VS Code diff (`--preview-diff`), and prompts `[y/N]` before overwriting the original source file (or auto-approves with `-y` / `--yes`).
 
-## 🏗️ Repository Architecture
-
-```
-codeproof/
-├── cli/
-│   ├── __init__.py
-│   └── main.py              # CLI entry point (click + rich formatting)
-├── slicer/
-│   ├── __init__.py
-│   ├── ast_parser.py        # Multi-language AST parsing using tree-sitter & fallback
-│   └── pdg_slicer.py        # NetworkX Program Dependence Graph (PDG) backward slicer
-├── generator/
-│   ├── __init__.py
-│   ├── prompt_builder.py    # Structured vulnerability prompt builder
-│   └── constrained_gen.py   # Quantized LLM pipeline (Qwen2.5-Coder-7B) with CFG fallback
-├── verifier/
-│   ├── __init__.py
-│   ├── c_sanitizer.py       # Docker Clang AddressSanitizer & UBSan harness
-│   ├── taint_tracer.py      # Semgrep AST taint-reachability analysis runner
-│   └── smt_prover.py        # Z3 SMT-LIB v2 boundary invariant theorem prover
-├── engine.py                # 4-stage closed-loop orchestrator & self-repair loop
-├── requirements.txt         # Production dependencies
-├── README.md                # Framework documentation
-└── tests/
-    └── fixtures/
-        └── sample_vuln.c    # Vulnerable CWE-120 buffer overflow test fixture
-```
-
----
-
-## ⚙️ Key Features & Pipeline Stages
-
-1. **Stage 1: AST Slicing & Context Isolation (`slicer/`)**
-   - Parses source code (C/C++, Java, Python) into AST using `tree-sitter`.
-   - Constructs a NetworkX Program Dependence Graph (PDG) modeling data and control dependencies.
-   - Computes backward slices starting from `--sink-line` to isolate deterministic context influencing the sink line.
-
-2. **Stage 2: Constrained Neural Generation (`generator/`)**
-   - Wraps sliced code context, CWE classification, and verification feedback into a structured prompt.
-   - Leverages `Qwen/Qwen2.5-Coder-7B-Instruct` with `bitsandbytes` 4-bit quantization setup.
-   - Includes a pure-Python Context-Free Grammar (CFG) logit-masking and regex-validator fallback mechanism.
-
-3. **Stage 3: Multi-Tier Verification Harness (`verifier/`)**
-   - **Dynamic**: Runs Clang/GCC with `-fsanitize=address,undefined` inside Docker / host compiler to verify memory safety under overflow payloads.
-   - **Static**: Executes `semgrep` AST security rules to confirm taint paths are blocked.
-   - **Symbolic**: Translates boundary invariant assertions into Microsoft `z3-solver` expressions to formally prove zero out-of-bounds access.
-
-4. **Stage 4: Closed-Loop Self-Repair (`engine.py`)**
-   - Executes up to 2 self-repair iterations. If any verifier fails, diagnostic logs are fed back into prompt memory.
-   - Outputs unified Git diffs (`patch.diff`).
-
----
-
-## 🚀 Installation & Setup
+## Installation
 
 ```bash
-# Clone repository
-git clone https://github.com/Prateek-Bhushan-Tripathi/portfolio.git
-cd portfolio
-
-# Install dependencies
-pip install -r requirements.txt
+pip install -e .
 ```
 
----
-
-## 💻 CLI Usage
-
-Execute automated program repair against a vulnerable C source file:
+If `setuptools` is already installed in your virtual environment and you want to skip build isolation:
 
 ```bash
-python cli/main.py --file tests/fixtures/sample_vuln.c --sink-line 8 --cwe CWE-120 --output patch.diff
+pip install -e . --no-build-isolation
 ```
 
-### CLI Arguments:
-- `--file` / `-f`: Path to vulnerable source file (Required).
-- `--sink-line` / `-s`: Line number of the vulnerable sink (Required).
-- `--cwe` / `-c`: Target CWE identifier (Default: `CWE-120`).
-- `--output` / `-o`: Output path for verified unified git diff (Default: `patch.diff`).
+Optional extras:
+- `pip install -e ".[dev]"` for `pytest`
+- `pip install -e ".[llm]"` for local quantized LLM generation (`torch`, `transformers`, `bitsandbytes`)
 
----
-
-## 🧪 Testing & Verification
-
-Run the test suite with `pytest`:
+## CLI Usage
 
 ```bash
-pytest
+# Full-file scan, save repaired_<file>, and open VS Code diff before [y/N] prompt
+codeproof -f path/to/target.c --save-fixed --preview-diff
+
+# Skip Clang/Docker ASan execution (reports ASan: SIMULATED in summary tables)
+codeproof -f path/to/target.c --save-fixed --skip-dynamic
+
+# Non-interactive mode (auto-approve overwriting the target file)
+codeproof -f path/to/target.c --save-fixed --skip-dynamic -y
+
+# Single-sink mode at a specific 1-indexed line
+codeproof -f path/to/target.c -s 8 -c CWE-120 -o patch.diff
+
+# Run experimental Python adapter explicitly or by .py extension
+codeproof -f path/to/app.py --lang python --save-fixed --skip-dynamic
 ```
 
----
+## Supported Vulnerability Classes
 
-## 📄 License
-MIT License
+### C (Primary)
+- **CWE-120 (Buffer & Format Sinks)**: `strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `memcpy`, `memmove`, and unbounded `%s` in `scanf` / `sscanf` / `fscanf`, across stack arrays, `malloc` / `calloc` / `realloc` heap buffers, and struct fields.
+- **CWE-190 (Integer Overflow)**: Multiplication and addition overflow in `malloc` and `calloc` size expressions, verified with Z3.
+- **CWE-416 (Use-After-Free)**: Pointer dereferences following `free()` without a `NULL` reset or guard.
+- **Intraprocedural Pointer Aliasing**: Resolves local pointer chains and reassignments within a single function to their underlying stack, heap, or struct buffer capacity.
+
+### Python (Experimental Adapter)
+- **CWE-78**: Detects `subprocess.run` / `Popen` / `call` / `check_call` / `check_output` with `shell=True`. Rewrites safe literal string commands (without shell metacharacters `|`, `;`, `&`, `>`, `<`, `$`, `` ` ``) into `shlex.split` argument lists with `shell=False` and validates with `ast.parse`; dynamic commands or commands with metacharacters are flagged and marked `SKIPPED`.
+- **CWE-95**: Rewrites single-argument `eval()` calls to `ast.literal_eval()` (adding `import ast` when needed); flags `exec()` and ambiguous calls without unsafe auto-rewrites.
+- **CWE-502**: Rewrites `yaml.load()` (without `SafeLoader` / `CSafeLoader`) and `yaml.unsafe_load()` to `yaml.safe_load()`. Also detects `pickle.loads()` and `pickle.load()` and marks them `SKIPPED` (requires format/schema migration such as `json`, not an automatic drop-in swap).
+
+## VS Code Integration (`.vscode/`)
+
+- **Tasks (`.vscode/tasks.json`)**:
+  - `CodeProof: Run on Active File (Interactive)`: runs `.venv\Scripts\python.exe -m cli.main -f ${file} --save-fixed --skip-dynamic`.
+  - `CodeProof: Run on Active File (Auto-Approve -y)`: adds `-y` for non-interactive overwrite.
+- **Local Extension (`.vscode/extensions/codeproof-runner/`)**:
+  - Registers `CodeProof: Run on Active File` (`codeproof.runActiveFile`, exposed in the editor title bar) and `CodeProof: Run on Active File (Auto-Approve -y)` (`codeproof.runActiveFileAutoApprove`).
+
+## Running Tests
+
+```bash
+pytest -v tests/test_apr.py
+```
+
+On Windows with the repository virtual environment:
+
+```powershell
+.\.venv\Scripts\pytest.exe -v tests/test_apr.py
+```
+
+## Current Scope & Future Work
+
+- **Interprocedural Analysis**: Cross-function pointer propagation and pointer-arithmetic offsets (e.g., `buf + 4`) are out of scope for automated rewriting and are safely skipped rather than patched with guessed bounds.
+- **General Logic Bugs**: Patch synthesis and Z3 proofs target memory safety, integer allocation bounds, UAF guards, and specific Python AST sinks rather than arbitrary semantic bugs.
+- **Dynamic Sanitizer Execution**: Full live ASan/UBSan execution requires Docker (`clang:latest`) or host `clang`/`gcc` and a `main()` entry point; `--skip-dynamic`, `--mock`, and compilation-only targets report `ASan: SIMULATED` in verification output.

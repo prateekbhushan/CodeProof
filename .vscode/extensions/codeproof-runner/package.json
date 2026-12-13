@@ -1,0 +1,41 @@
+{
+  "name": "codeproof-runner",
+  "displayName": "CodeProof Runner",
+  "description": "One-click CodeProof APR runner for the active editor file.",
+  "version": "0.1.0",
+  "publisher": "codeproof-local",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onCommand:codeproof.runActiveFile",
+    "onCommand:codeproof.runActiveFileAutoApprove"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeproof.runActiveFile",
+        "title": "CodeProof: Run on Active File",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "codeproof.runActiveFileAutoApprove",
+        "title": "CodeProof: Run on Active File (Auto-Approve -y)",
+        "icon": "$(check-all)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "codeproof.runActiveFile",
+          "when": "resourceScheme == file",
+          "group": "navigation@100"
+        }
+      ]
+    }
+  }
+}

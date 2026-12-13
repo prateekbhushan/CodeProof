@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codeproof"
+version = "0.1.0"
+description = "AST-guided neuro-symbolic Automated Program Repair (APR) and vulnerability remediation CLI."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "tree-sitter>=0.21.3",
+    "tree-sitter-c>=0.21.3",
+    "networkx>=3.0",
+    "z3-solver>=4.12.0",
+    "semgrep>=1.35.0",
+    "click>=8.0.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+]
+llm = [
+    "torch",
+    "transformers",
+    "bitsandbytes",
+]
+
+[project.scripts]
+codeproof = "cli.main:main"
+
+[tool.setuptools]
+py-modules = ["engine"]
+
+[tool.setuptools.packages.find]
+include = ["adapters*", "cli*", "generator*", "slicer*", "verifier*"]
