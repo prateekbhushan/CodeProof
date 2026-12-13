@@ -196,13 +196,22 @@ def _scope_ast_for_line(root: ASTNode, target_line: int) -> ASTNode:
 
     scoped_children: List[ASTNode] = []
     found_enclosing = False
-    for child in root.children:
-        if child.type_name == "function_definition":
-            if child.start_line <= target_line <= child.end_line:
+    _GLOBAL_NODE_TYPES = ("declaration", "preproc_def", "type_definition", "struct_specifier")
+    _WRAPPER_NODE_TYPES = ("preproc_ifdef", "preproc_if", "preproc_else", "preproc_elif", "linkage_specification")
+
+    def _collect_scoped(nodes: List[ASTNode]) -> None:
+        nonlocal found_enclosing
+        for child in nodes:
+            if child.type_name == "function_definition":
+                if child.start_line <= target_line <= child.end_line:
+                    scoped_children.append(child)
+                    found_enclosing = True
+            elif child.type_name in _GLOBAL_NODE_TYPES:
                 scoped_children.append(child)
-                found_enclosing = True
-        elif child.type_name in ("declaration", "preproc_def", "type_definition", "struct_specifier"):
-            scoped_children.append(child)
+            elif child.type_name in _WRAPPER_NODE_TYPES:
+                _collect_scoped(child.children)
+
+    _collect_scoped(root.children)
 
     if not found_enclosing:
         return root

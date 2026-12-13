@@ -50,10 +50,12 @@ codeproof -f path/to/app.py --lang python --save-fixed --skip-dynamic
 ## Supported Vulnerability Classes
 
 ### C (Primary)
-- **CWE-120 (Buffer & Format Sinks)**: `strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, `memcpy`, `memmove`, and unbounded `%s` in `scanf` / `sscanf` / `fscanf`, across stack arrays, `malloc` / `calloc` / `realloc` heap buffers, and struct fields.
+- **CWE-120 / SEI CERT C (`STR31-C`, `ARR38-C`)**: `strcpy`, `strcat`, unbounded `strncat`, `sprintf`, `vsprintf`, `gets`, `memcpy`, `memmove`, and unbounded `%s` in `scanf` / `sscanf` / `fscanf` (including multi-line calls), while leaving bounded `snprintf`, `cap - strlen(dst) - 1` `strncat`, and `len <= cap` guarded `memcpy`/`memmove` untouched.
+- **Macro, Global, Struct & Alias Capacity Resolution**: Resolves numeric/parenthesized `#define` constants, file-scope global fixed arrays, same-file `struct` fields (`.` and `->`), `malloc` / `calloc` / `realloc` heap allocations, and intraprocedural pointer aliasing chains.
+- **CWE-134 / SEI CERT `FIO30-C` (Format Strings)**: Rewrites non-literal `printf(arg)` and `fprintf(stream, arg)` calls to `"%s"` format strings.
 - **CWE-190 (Integer Overflow)**: Multiplication and addition overflow in `malloc` and `calloc` size expressions, verified with Z3.
 - **CWE-416 (Use-After-Free)**: Pointer dereferences following `free()` without a `NULL` reset or guard.
-- **Intraprocedural Pointer Aliasing**: Resolves local pointer chains and reassignments within a single function to their underlying stack, heap, or struct buffer capacity.
+- **C89/C99 -> C17/C23 Modernization & Header Injection**: Modernizes K&R function definitions and `void main(...)` signatures to typed C17/C23 prototypes, and injects missing standard headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`) only when repairs are applied.
 
 ### Python (Experimental Adapter)
 - **CWE-78**: Detects `subprocess.run` / `Popen` / `call` / `check_call` / `check_output` with `shell=True`. Rewrites safe literal string commands (without shell metacharacters `|`, `;`, `&`, `>`, `<`, `$`, `` ` ``) into `shlex.split` argument lists with `shell=False` and validates with `ast.parse`; dynamic commands or commands with metacharacters are flagged and marked `SKIPPED`.
@@ -68,16 +70,18 @@ codeproof -f path/to/app.py --lang python --save-fixed --skip-dynamic
 - **Local Extension (`.vscode/extensions/codeproof-runner/`)**:
   - Registers `CodeProof: Run on Active File` (`codeproof.runActiveFile`, exposed in the editor title bar) and `CodeProof: Run on Active File (Auto-Approve -y)` (`codeproof.runActiveFileAutoApprove`).
 
-## Running Tests
+## Running Tests & Benchmarks
 
 ```bash
 pytest -v tests/test_apr.py
+python benchmarks/run_c_benchmark.py
 ```
 
 On Windows with the repository virtual environment:
 
 ```powershell
 .\.venv\Scripts\pytest.exe -v tests/test_apr.py
+.\.venv\Scripts\python.exe benchmarks/run_c_benchmark.py
 ```
 
 ## Current Scope & Future Work

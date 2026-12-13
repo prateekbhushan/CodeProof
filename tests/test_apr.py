@@ -1244,3 +1244,562 @@ def load_blob(raw, fp):
     assert res_pickle["verified_count"] == 0
     assert res_pickle["skipped_count"] == 1
     assert res_pickle["patched_code"] == only_pickle.read_text(encoding="utf-8")
+
+
+def test_macro_define_global_and_struct_capacity_resolution(tmp_path):
+    c_code = """#include <stdio.h>
+#include <string.h>
+
+#define BUF_CAP 32
+#define DOUBLE_CAP (BUF_CAP * 2)
+
+static char g_buf[DOUBLE_CAP];
+
+struct State {
+    char buf[48];
+};
+
+struct Other {
+    char buf[12];
+};
+
+void macro_copy(const char *src) {
+    char local_buf[BUF_CAP];
+    strcpy(local_buf, src);
+}
+
+void macro_format(const char *src) {
+    char msg[BUF_CAP];
+    sprintf(msg, "%s", src);
+}
+
+void global_copy(const char *src) {
+    strcpy(g_buf, src);
+}
+
+void struct_ptr_copy(struct State *s, const char *src) {
+    strcpy(s->buf, src);
+}
+
+void struct_val_format(struct State st, const char *src) {
+    sprintf(st.buf, "%s", src);
+}
+"""
+    findings = scan_vulnerabilities(c_code, file_path="caps.c")
+    by_func = {f["function"]: f for f in findings}
+    assert by_func["macro_copy"]["buffer_size"] == 32
+    assert by_func["macro_format"]["buffer_size"] == 32
+    assert by_func["global_copy"]["buffer_size"] == 64
+    assert by_func["struct_ptr_copy"]["buffer_size"] == 48
+    assert by_func["struct_val_format"]["buffer_size"] == 48
+
+    c_file = tmp_path / "caps.c"
+    c_file.write_text(c_code, encoding="utf-8")
+    diff_file = tmp_path / "caps.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["total_detected"] == 5
+    assert res["verified_count"] == 5
+    assert res["skipped_count"] == 0
+
+    repaired = res["patched_code"]
+    assert "if (strlen(src) < 32)" in repaired
+    assert 'snprintf(msg, 32, "%s", src);' in repaired
+    assert "if (strlen(src) < 64)" in repaired
+    assert "strcpy(g_buf, src);" in repaired
+    assert "if (strlen(src) < 48)" in repaired
+    assert "strcpy(s->buf, src);" in repaired
+    assert 'snprintf(st.buf, 48, "%s", src);' in repaired
+
+
+def test_multiline_sprintf_replacement_and_scoped_pdg(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    c_code = """#include <stdio.h>
+
+void format_multiline(const char *dir, const char *name) {
+    char dst[64];
+    sprintf(
+        dst,
+        "%s/%s",
+        dir,
+        name);
+}
+
+void format_multiline_simple(const char *src) {
+    char buf[32];
+    sprintf(
+        buf,
+        "%s",
+        src);
+}
+"""
+    c_file = tmp_path / "multiline.c"
+    c_file.write_text(c_code, encoding="utf-8")
+    diff_file = tmp_path / "multiline.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["total_detected"] == 2
+    assert res["verified_count"] == 2
+    assert res["skipped_count"] == 0
+
+    repaired = res["patched_code"]
+    assert 'snprintf(dst, 64, "%s/%s", dir, name);' in repaired
+    assert 'snprintf(buf, 32, "%s", src);' in repaired
+    assert "sprintf(" not in repaired
+    assert "dir,\n" not in repaired
+    assert "        dst," not in repaired
+    assert "        name);" not in repaired
+    assert "        src);" not in repaired
+
+    ts_lang = tree_sitter.Language(tree_sitter_c.language())
+    ts_parser = tree_sitter.Parser(ts_lang)
+    tree = ts_parser.parse(bytes(repaired, "utf8"))
+    assert tree.root_node.has_error is False
+
+    # Single-sink mode also replaces the full multi-line call cleanly
+    single_c_file = tmp_path / "single_multiline.c"
+    single_c_file.write_text(
+        """#include <stdio.h>
+
+void format_multiline_simple(const char *src) {
+    char buf[32];
+    sprintf(
+        buf,
+        "%s",
+        src);
+}
+""",
+        encoding="utf-8",
+    )
+    single_diff = tmp_path / "single_multiline.diff"
+    single_res = run_apr_engine(
+        file_path=str(single_c_file),
+        sink_line=5,
+        cwe="CWE-120",
+        output_path=str(single_diff),
+        skip_dynamic=True,
+    )
+    assert single_res["success"] is True
+    assert 'snprintf(buf, 32, "%s", src);' in single_res["patched_code"]
+    assert single_res["patched_code"].count("src);") == 1
+    assert ts_parser.parse(bytes(single_res["patched_code"], "utf8")).root_node.has_error is False
+
+
+def test_sei_cert_strcat_and_strncat_bounds(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    c_code = """#include <stdio.h>
+#include <string.h>
+
+#define MSG_CAP 32
+
+void vuln_strcat_nonempty(const char *extra) {
+    char buf[MSG_CAP];
+    strcpy(buf, "pre:");
+    strcat(buf, extra);
+}
+
+void vuln_strncat_bad_bound(const char *extra) {
+    char buf[32];
+    strncat(buf, extra, 32);
+}
+
+void safe_strncat_sizeof(const char *extra) {
+    char buf[32];
+    buf[0] = '\\0';
+    strncat(buf, extra, sizeof(buf) - strlen(buf) - 1);
+}
+
+void safe_strncat_cap(const char *extra) {
+    char buf[32];
+    if (strlen(buf) < 32) {
+        strncat(buf, extra, 32 - strlen(buf) - 1);
+    }
+}
+"""
+    findings = scan_vulnerabilities(c_code, file_path="str31.c")
+    by_func = {f["function"]: f for f in findings}
+    assert set(by_func.keys()) == {"vuln_strcat_nonempty", "vuln_strncat_bad_bound"}
+    assert by_func["vuln_strcat_nonempty"]["sink_name"] == "strcat"
+    assert by_func["vuln_strcat_nonempty"]["buffer_size"] == 32
+    assert by_func["vuln_strncat_bad_bound"]["sink_name"] == "strncat"
+    assert "safe_strncat_sizeof" not in by_func
+    assert "safe_strncat_cap" not in by_func
+
+    # Z3 accepts guarded cap - strlen(dst) - 1 and rejects off-by-one cap - strlen(dst)
+    z3_ok = verify_symbolic(
+        "str31.c",
+        "void f(const char *s) { char b[32]; if (strlen(b) < 32) { strncat(b, s, 32 - strlen(b) - 1); } }",
+    )
+    assert z3_ok["success"] is True
+
+    z3_off_by_one = verify_symbolic(
+        "str31.c",
+        "void f(const char *s) { char b[32]; if (strlen(b) < 32) { strncat(b, s, 32 - strlen(b)); } }",
+    )
+    assert z3_off_by_one["success"] is False
+
+    c_file = tmp_path / "str31.c"
+    c_file.write_text(c_code, encoding="utf-8")
+    diff_file = tmp_path / "str31.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["total_detected"] == 2
+    assert res["verified_count"] == 2
+    assert res["skipped_count"] == 0
+
+    repaired = res["patched_code"]
+    assert "if (strlen(buf) + strlen(extra) < 32)" in repaired
+    assert "if (strlen(buf) < 32)" in repaired
+    assert "strncat(buf, extra, 32 - strlen(buf) - 1);" in repaired
+    assert scan_vulnerabilities(repaired, file_path="str31.c") == []
+
+    ts_parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert ts_parser.parse(bytes(repaired, "utf8")).root_node.has_error is False
+
+
+def test_sei_cert_memcpy_memmove_arr38_guards(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    c_code = """#include <stdio.h>
+#include <string.h>
+
+int vuln_memcpy(const char *src, size_t n) {
+    char dst[24];
+    memcpy(dst, src, n);
+    return 0;
+}
+
+void vuln_memmove_weak_guard(const char *src, size_t n) {
+    char dst[24];
+    if (n > 0) {
+        memmove(dst, src, n);
+    }
+}
+
+int safe_memcpy_guarded(const char *src, size_t n) {
+    char dst[24];
+    if (n <= 24) {
+        memcpy(dst, src, n);
+    }
+    return 0;
+}
+
+void safe_memmove_sizeof_guarded(const char *src, size_t n) {
+    char dst[24];
+    if (n <= sizeof(dst)) {
+        memmove(dst, src, n);
+    }
+}
+
+void safe_memcpy_const(const char *src) {
+    char dst[24];
+    memcpy(dst, src, 16);
+}
+"""
+    findings = scan_vulnerabilities(c_code, file_path="arr38.c")
+    by_func = {f["function"]: f for f in findings}
+    assert set(by_func.keys()) == {"vuln_memcpy", "vuln_memmove_weak_guard"}
+    assert by_func["vuln_memcpy"]["sink_name"] == "memcpy"
+    assert by_func["vuln_memmove_weak_guard"]["sink_name"] == "memmove"
+    assert "safe_memcpy_guarded" not in by_func
+    assert "safe_memmove_sizeof_guarded" not in by_func
+    assert "safe_memcpy_const" not in by_func
+
+    assert verify_symbolic(
+        "arr38.c",
+        "void f(const char *s, size_t n) { char b[24]; if (n <= 24) { memcpy(b, s, n); } }",
+    )["success"] is True
+    assert verify_symbolic(
+        "arr38.c",
+        "void f(const char *s, size_t n) { char b[24]; if (n <= 25) { memcpy(b, s, n); } }",
+    )["success"] is False
+
+    c_file = tmp_path / "arr38.c"
+    c_file.write_text(c_code, encoding="utf-8")
+    diff_file = tmp_path / "arr38.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["total_detected"] == 2
+    assert res["verified_count"] == 2
+    assert res["skipped_count"] == 0
+
+    repaired = res["patched_code"]
+    assert "if (n <= 24)" in repaired
+    assert "return -1;" in repaired
+    assert "memmove(dst, src, n);" in repaired
+    assert scan_vulnerabilities(repaired, file_path="arr38.c") == []
+
+    ts_parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert ts_parser.parse(bytes(repaired, "utf8")).root_node.has_error is False
+
+
+def test_sei_cert_cwe134_format_string_printf_and_fprintf(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    c_code = """#include <stdio.h>
+
+void log_bad_printf(const char *user_input) {
+    printf(user_input);
+}
+
+void log_bad_fprintf(const char *user_input) {
+    fprintf(
+        stderr,
+        user_input);
+}
+
+void log_safe_literals(const char *user_input) {
+    printf("ok\\n");
+    printf("%s", user_input);
+    fprintf(stderr, "err: %s\\n", user_input);
+}
+"""
+    findings = scan_vulnerabilities(c_code, file_path="fio30.c")
+    by_func = {f["function"]: f for f in findings}
+    assert set(by_func.keys()) == {"log_bad_printf", "log_bad_fprintf"}
+    assert by_func["log_bad_printf"]["cwe"] == "CWE-134"
+    assert by_func["log_bad_printf"]["sink_name"] == "printf"
+    assert by_func["log_bad_fprintf"]["cwe"] == "CWE-134"
+    assert by_func["log_bad_fprintf"]["sink_name"] == "fprintf"
+    assert "log_safe_literals" not in by_func
+
+    c_file = tmp_path / "fio30.c"
+    c_file.write_text(c_code, encoding="utf-8")
+    diff_file = tmp_path / "fio30.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["total_detected"] == 2
+    assert res["verified_count"] == 2
+    assert res["skipped_count"] == 0
+
+    repaired = res["patched_code"]
+    assert 'printf("%s", user_input);' in repaired
+    assert 'fprintf(stderr, "%s", user_input);' in repaired
+    assert "printf(user_input);" not in repaired
+    assert scan_vulnerabilities(repaired, file_path="fio30.c") == []
+
+    ts_parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert ts_parser.parse(bytes(repaired, "utf8")).root_node.has_error is False
+
+    # Single-sink CWE-134 mode works for standalone fprintf(stderr, user_input)
+    single_file = tmp_path / "single_fprintf.c"
+    single_file.write_text(
+        "#include <stdio.h>\nvoid err(const char *msg) {\n    fprintf(stderr, msg);\n}\n",
+        encoding="utf-8",
+    )
+    single_diff = tmp_path / "single_fprintf.diff"
+    single_res = run_apr_engine(
+        file_path=str(single_file),
+        sink_line=3,
+        cwe="CWE-134",
+        output_path=str(single_diff),
+        skip_dynamic=True,
+    )
+    assert single_res["success"] is True
+    assert 'fprintf(stderr, "%s", msg);' in single_res["patched_code"]
+
+
+def test_legacy_kr_function_def_modernization(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    c_code = """#include <stdio.h>
+#include <string.h>
+
+int compute(a, b)
+    int a;
+    int b;
+{
+    return a + b;
+}
+
+void greet(s) char *s; {
+    char buf[16];
+    strcpy(buf, s);
+}
+
+int modern_ok(int x, int y) {
+    return x * y;
+}
+"""
+    findings = scan_vulnerabilities(c_code, file_path="kr_legacy.c")
+    kr_findings = [f for f in findings if f["cwe"] == "C23-KR"]
+    assert {f["function"] for f in kr_findings} == {"compute", "greet"}
+    assert any(f["function"] == "greet" and f["cwe"] == "CWE-120" for f in findings)
+
+    c_file = tmp_path / "kr_legacy.c"
+    c_file.write_text(c_code, encoding="utf-8")
+    diff_file = tmp_path / "kr_legacy.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 3
+    assert res["skipped_count"] == 0
+
+    repaired = res["patched_code"]
+    assert "int compute(int a, int b) {" in repaired
+    assert "void greet(char *s) {" in repaired
+    assert "if (strlen(s) < 16)" in repaired
+    assert "int modern_ok(int x, int y) {" in repaired
+    assert scan_vulnerabilities(repaired, file_path="kr_legacy.c") == []
+
+    ts_parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert ts_parser.parse(bytes(repaired, "utf8")).root_node.has_error is False
+
+
+def test_legacy_void_main_modernization(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    # Case 1: void main() -> int main(void)
+    c_empty_params = """#include <stdio.h>
+
+void main() {
+    printf("hello\\n");
+}
+"""
+    f1 = scan_vulnerabilities(c_empty_params, file_path="vmain1.c")
+    assert len(f1) == 1
+    assert f1[0]["cwe"] == "C23-MAIN"
+    assert f1[0]["sink_name"] == "void_main"
+
+    p1 = tmp_path / "vmain1.c"
+    p1.write_text(c_empty_params, encoding="utf-8")
+    r1 = run_multi_sink_apr_engine(file_path=str(p1), output_path=str(tmp_path / "vmain1.diff"), skip_dynamic=True)
+    assert r1["success"] is True
+    assert r1["verified_count"] == 1
+    assert "int main(void) {" in r1["patched_code"]
+    assert scan_vulnerabilities(r1["patched_code"], file_path="vmain1.c") == []
+
+    # Case 2: void main(int argc, char **argv) -> int main(int argc, char **argv)
+    c_with_params = """void main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+}
+"""
+    p2 = tmp_path / "vmain2.c"
+    p2.write_text(c_with_params, encoding="utf-8")
+    r2 = run_multi_sink_apr_engine(file_path=str(p2), output_path=str(tmp_path / "vmain2.diff"), skip_dynamic=True)
+    assert r2["success"] is True
+    assert "int main(int argc, char **argv) {" in r2["patched_code"]
+
+    ts_parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert ts_parser.parse(bytes(r1["patched_code"], "utf8")).root_node.has_error is False
+    assert ts_parser.parse(bytes(r2["patched_code"], "utf8")).root_node.has_error is False
+
+    # Case 3: Valid int main(void) is NOT flagged and left untouched
+    valid_main = """#include <stdio.h>
+
+int main(void) {
+    printf("ok\\n");
+    return 0;
+}
+"""
+    assert scan_vulnerabilities(valid_main, file_path="ok_main.c") == []
+    p3 = tmp_path / "ok_main.c"
+    p3.write_text(valid_main, encoding="utf-8")
+    r3 = run_multi_sink_apr_engine(file_path=str(p3), output_path=str(tmp_path / "ok_main.diff"), skip_dynamic=True)
+    assert r3["total_detected"] == 0
+    assert r3["patched_code"] == valid_main
+
+
+def test_auto_standard_header_injection(tmp_path):
+    # Case 1: strcpy with zero headers injects <stdio.h> and <string.h>
+    no_headers_code = """void copy_no_hdr(const char *src) {
+    char buf[16];
+    strcpy(buf, src);
+}
+"""
+    f1 = tmp_path / "no_hdr.c"
+    f1.write_text(no_headers_code, encoding="utf-8")
+    r1 = run_multi_sink_apr_engine(file_path=str(f1), output_path=str(tmp_path / "no_hdr.diff"), skip_dynamic=True)
+    assert r1["success"] is True
+    assert r1["verified_count"] == 1
+    assert "#include <stdio.h>" in r1["patched_code"]
+    assert "#include <string.h>" in r1["patched_code"]
+
+    # Case 2: malloc(a * b) with existing #include <stdlib.h> and SIZE_MAX guard needs <stdio.h> & <stdint.h>
+    alloc_code = """#include <stdlib.h>
+
+int *alloc_buf(size_t count) {
+    size_t cap_hint = SIZE_MAX;
+    (void)cap_hint;
+    return (int *)malloc(count * sizeof(int));
+}
+"""
+    f2 = tmp_path / "alloc_hdr.c"
+    f2.write_text(alloc_code, encoding="utf-8")
+    r2 = run_multi_sink_apr_engine(file_path=str(f2), output_path=str(tmp_path / "alloc_hdr.diff"), skip_dynamic=True)
+    assert r2["success"] is True
+    assert r2["verified_count"] == 1
+    assert r2["patched_code"].count("#include <stdlib.h>") == 1
+    assert "#include <stdio.h>" in r2["patched_code"]
+    assert "#include <stdint.h>" in r2["patched_code"]
+
+    # Case 3: Already-safe file with 0 repairs is left completely unmodified (no header injection)
+    safe_no_stdio = """#include <string.h>
+
+void safe_copy(const char *src) {
+    char buf[16];
+    if (strlen(src) < 16) {
+        strcpy(buf, src);
+    }
+}
+"""
+    f3 = tmp_path / "safe_no_hdr.c"
+    f3.write_text(safe_no_stdio, encoding="utf-8")
+    r3 = run_multi_sink_apr_engine(file_path=str(f3), output_path=str(tmp_path / "safe_no_hdr.diff"), skip_dynamic=True)
+    assert r3["success"] is True
+    assert r3["total_detected"] == 0
+    assert r3["verified_count"] == 0
+    assert r3["patched_code"] == safe_no_stdio
+
+
+def test_c_accuracy_benchmark_clears_96_percent():
+    from benchmarks.run_c_benchmark import run_accuracy_benchmark
+
+    metrics = run_accuracy_benchmark()
+    assert metrics["total"] == 28
+    assert metrics["syntax_errors"] == 0
+    assert metrics["accuracy"] >= 96.0

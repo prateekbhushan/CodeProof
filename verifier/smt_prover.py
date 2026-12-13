@@ -6,8 +6,11 @@ from verifier.taint_tracer import (
     _extract_macros,
     _extract_cwe190_info,
     _is_cwe190_guard_condition,
+    _is_c_string_literal,
+    _resolve_size_token,
     _split_c_args,
     resolve_buffer_capacity_for_target,
+    scan_vulnerabilities,
 )
 
 logger = logging.getLogger("CodeProof.Verifier.SMTProver")
@@ -31,7 +34,7 @@ def _resolve_limit_expr(rhs_val: str, buffer_size: int, macros: Dict[str, int]) 
     if m_sizeof:
         sub = int(m_sizeof.group(1)) if m_sizeof.group(1) else 0
         return buffer_size - sub
-    return None
+    return _resolve_size_token(rhs, macros)
 
 
 def _prove_with_z3_or_fallback(
@@ -599,6 +602,175 @@ def _verify_cwe190_with_z3(
     }
 
 
+def _prove_strncat_with_z3(
+    check_code: str,
+    eff_buf_size: int,
+    macros: Dict[str, int],
+) -> Optional[Dict[str, Any]]:
+    """Formally verifies strncat(dst, src, bound) cannot overflow eff_buf_size in Z3."""
+    m_call = re.search(r'\bstrncat\s*\(', check_code)
+    if not m_call:
+        return None
+    open_idx = m_call.end() - 1
+    depth = 0
+    close_idx = -1
+    for i in range(open_idx, len(check_code)):
+        if check_code[i] == "(":
+            depth += 1
+        elif check_code[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+    if close_idx <= open_idx:
+        return None
+    args = _split_c_args(check_code[open_idx + 1:close_idx])
+    if len(args) < 3:
+        return None
+
+    dst_norm = re.sub(r'\s+', '', args[0].strip())
+    bound_raw = args[2].strip()
+    bound_norm = re.sub(r'\s+', '', bound_raw)
+    while bound_norm.startswith("(") and bound_norm.endswith(")"):
+        bound_norm = bound_norm[1:-1]
+
+    # Check optional enclosing guard on strlen(dst)
+    guard_op: Optional[str] = None
+    guard_lim: Optional[int] = None
+    m_guard = re.search(
+        rf'if\s*\(\s*strlen\s*\(\s*{re.escape(dst_norm)}\s*\)\s*(<|<=|==)\s*([A-Za-z_0-9]+|sizeof\s*\([^)]+\)(?:\s*-\s*\d+)?)\s*\)',
+        re.sub(r'\s+', ' ', check_code),
+    )
+    if m_guard:
+        guard_op = m_guard.group(1)
+        guard_lim = _resolve_limit_expr(m_guard.group(2), eff_buf_size, macros)
+
+    strlen_pat = rf'strlen\({re.escape(dst_norm)}\)'
+    m_dyn = (
+        re.match(rf'^(.+?)-{strlen_pat}-(\d+)$', bound_norm)
+        or re.match(rf'^(.+?)-(\d+)-{strlen_pat}$', bound_norm)
+        or re.match(rf'^(.+?)-{strlen_pat}()$', bound_norm)
+    )
+    const_bound = _resolve_limit_expr(bound_raw, eff_buf_size, macros)
+
+    if HAS_Z3:
+        try:
+            len_dst = z3.Int("len_dst")
+            len_src = z3.Int("len_src")
+            s = z3.Solver()
+            s.set("timeout", 3000)
+            s.add(len_dst >= 0, len_src >= 0)
+            if guard_op == "<" and guard_lim is not None:
+                s.add(len_dst < guard_lim)
+            elif guard_op == "<=" and guard_lim is not None:
+                s.add(len_dst <= guard_lim)
+            elif guard_op == "==" and guard_lim is not None:
+                s.add(len_dst == guard_lim)
+
+            if m_dyn:
+                cap_expr = m_dyn.group(1)
+                while cap_expr.startswith("(") and cap_expr.endswith(")"):
+                    cap_expr = cap_expr[1:-1]
+                sub_val = int(m_dyn.group(2)) if m_dyn.group(2) else 0
+                cap_val = _resolve_limit_expr(cap_expr, eff_buf_size, macros)
+                if cap_val is None:
+                    return None
+                avail = cap_val - len_dst - sub_val
+                result_len = len_dst + z3.If(avail > 0, z3.If(len_src < avail, len_src, avail), 0)
+                s.add(z3.Or(avail < 0, result_len >= eff_buf_size))
+            elif const_bound is not None:
+                result_len = len_dst + z3.If(len_src < const_bound, len_src, const_bound)
+                s.add(result_len >= eff_buf_size)
+            else:
+                return None
+
+            res = s.check()
+            if res == z3.unsat:
+                return {
+                    "success": True,
+                    "logs": f"Z3 SMT Invariant Proof SUCCESS: strncat({dst_norm}, ..., {bound_raw}) guarantees resulting length < {eff_buf_size}.",
+                    "counterexample": None,
+                }
+            model = s.model() if res == z3.sat else None
+            cex = (
+                f"Counterexample found: len_dst={model[len_dst]}, len_src={model[len_src]}"
+                if model
+                else "Solver timed out or unknown."
+            )
+            return {
+                "success": False,
+                "logs": f"Z3 SMT Invariant Proof FAILED: strncat({dst_norm}, ..., {bound_raw}) can reach/exceed capacity {eff_buf_size}.",
+                "counterexample": cex,
+            }
+        except Exception as e:
+            logger.error(f"Z3 strncat check failed: {e}")
+    return None
+
+
+def _verify_cwe134_format_literal(check_code: str, sink_name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Checks that printf/fprintf format arguments are string literals (CWE-134)."""
+    is_cwe134_target = sink_name in ("printf", "fprintf")
+    if not is_cwe134_target and sink_name is None:
+        has_fmt_call = bool(re.search(r'\b(?:printf|fprintf)\s*\(', check_code))
+        has_other_sink = bool(re.search(
+            r'\b(?:strcpy|strcat|strncat|sprintf|vsprintf|gets|memcpy|memmove|wcscpy|wcscat|scanf|sscanf|fscanf|snprintf|vsnprintf|fgets|malloc|calloc)\s*\(',
+            check_code,
+        ))
+        is_cwe134_target = has_fmt_call and not has_other_sink
+
+    if not is_cwe134_target:
+        return None
+
+    for m in re.finditer(r'\b(printf|fprintf)\s*\(', check_code):
+        callee = m.group(1)
+        open_idx = m.end() - 1
+        depth = 0
+        in_str: Optional[str] = None
+        escape = False
+        close_idx = -1
+        for i in range(open_idx, len(check_code)):
+            ch = check_code[i]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\" and in_str is not None:
+                escape = True
+                continue
+            if ch in ('"', "'"):
+                in_str = None if in_str == ch else (ch if in_str is None else in_str)
+                continue
+            if in_str is not None:
+                continue
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    close_idx = i
+                    break
+        if close_idx <= open_idx:
+            continue
+        args = _split_c_args(check_code[open_idx + 1:close_idx])
+        if callee == "printf" and len(args) == 1 and not _is_c_string_literal(args[0]):
+            return {
+                "success": False,
+                "logs": "Z3 SMT CWE-134 Proof FAILED: printf() called with non-literal format argument.",
+                "counterexample": f"Uncontrolled format argument: {args[0].strip()}",
+            }
+        if callee == "fprintf" and len(args) == 2 and not _is_c_string_literal(args[1]):
+            return {
+                "success": False,
+                "logs": "Z3 SMT CWE-134 Proof FAILED: fprintf() called with non-literal format argument.",
+                "counterexample": f"Uncontrolled format argument: {args[1].strip()}",
+            }
+
+    return {
+        "success": True,
+        "logs": "Z3 SMT Invariant Proof SUCCESS: Format string literal invariant verified.",
+        "counterexample": None,
+    }
+
+
 def verify_smt_prover(
     file_path: str,
     code: str,
@@ -624,7 +796,7 @@ def verify_smt_prover(
     if sink_name in ("malloc", "calloc"):
         return _verify_cwe190_with_z3(check_code, code, target_lines, macros)
     if sink_name is None and not re.search(
-        r'\b(?:strcpy|strcat|sprintf|vsprintf|gets|memcpy|memmove|wcscpy|wcscat|scanf|sscanf|fscanf|snprintf|vsnprintf|fgets|printf)\s*\(',
+        r'\b(?:strcpy|strcat|strncat|sprintf|vsprintf|gets|memcpy|memmove|wcscpy|wcscat|scanf|sscanf|fscanf|snprintf|vsnprintf|fgets)\s*\(',
         check_code,
     ):
         if _find_cwe190_alloc_call(check_code, macros) is not None:
@@ -650,6 +822,30 @@ def verify_smt_prover(
             "counterexample": None,
         }
 
+    # Legacy C89/C99 -> Modern C17/C23 signature check (K&R / void main)
+    if sink_name in ("kr_function_def", "void_main"):
+        remaining = [
+            f for f in scan_vulnerabilities(code, file_path=file_path, target_lines=target_lines)
+            if f.get("sink_name") in ("kr_function_def", "void_main")
+            and (target_lines is None or (f["line"] <= target_lines[1] and f["end_line"] >= target_lines[0]))
+        ]
+        if remaining:
+            return {
+                "success": False,
+                "logs": f"Z3 SMT Legacy C Check FAILED: {remaining[0]['message']}",
+                "counterexample": remaining[0]["message"],
+            }
+        return {
+            "success": True,
+            "logs": "Z3 SMT Invariant Proof SUCCESS: Modernized C17/C23 function signature verified.",
+            "counterexample": None,
+        }
+
+    # CWE-134 format string safe literal check (runs before buffer capacity resolution)
+    cwe134_res = _verify_cwe134_format_literal(check_code, sink_name)
+    if cwe134_res is not None:
+        return cwe134_res
+
     # Resolve target buffer capacity scoped to target_lines / enclosing function
     eff_buf_size = buffer_size
     if eff_buf_size is None:
@@ -665,15 +861,12 @@ def verify_smt_prover(
             }
     logger.info(f"Extracted symbolic buffer bound capacity: {eff_buf_size} bytes")
 
-    # CWE-134 format string safe literal check
-    if sink_name == "printf" and re.search(r'\bprintf\s*\(\s*"[^"]*"', check_code):
-        return {
-            "success": True,
-            "logs": "Z3 SMT Invariant Proof SUCCESS: Format string literal invariant verified.",
-            "counterexample": None,
-        }
-
     is_raw_copy = sink_name in ("memcpy", "memmove") or bool(re.search(r'\b(?:memcpy|memmove)\s*\(', check_code))
+
+    # 2.0. Bounded strncat verification
+    strncat_res = _prove_strncat_with_z3(check_code, eff_buf_size, macros)
+    if strncat_res is not None:
+        return strncat_res
 
     # 2a. Parse strcat sum-of-lengths guard: if (strlen(a) + strlen(b) < N)
     sum_guard = re.search(
@@ -689,7 +882,7 @@ def verify_smt_prover(
 
     # 2b. Parse standard guard condition: if (strlen(x) < N), if (len <= N), or if (64 <= 19)
     guard_match = re.search(
-        r'if\s*\(\s*((?:strlen|wcslen)\([^)]+\)|[A-Za-z_0-9]+)\s*(<|<=|==)\s*([A-Za-z_0-9]+|sizeof\s*\([^)]+\)(?:\s*-\s*\d+)?)\s*\)',
+        r'if\s*\(\s*((?:strlen|wcslen)\([^)]+\)|[A-Za-z_0-9]+|[^()<>=!&|]+)\s*(<|<=|==)\s*([A-Za-z_0-9]+|sizeof\s*\([^)]+\)(?:\s*-\s*\d+)?)\s*\)',
         check_code,
     )
     if guard_match:

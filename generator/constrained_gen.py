@@ -3,13 +3,17 @@ import re
 import logging
 from typing import Optional, Dict, Any, List, Tuple
 
-from slicer.ast_parser import parse_code, HAS_TREE_SITTER
+from slicer.ast_parser import ASTNode, parse_code, HAS_TREE_SITTER
 from verifier.taint_tracer import (
     _extract_macros,
-    _extract_buffer_sizes,
+    _extract_global_buffer_sizes,
+    _extract_typed_struct_fields,
+    _extract_struct_var_types,
     _extract_function_buffers_and_aliases,
+    _extract_call_info,
     _lookup_dest_buffer,
     _split_c_args,
+    inspect_legacy_c_signature,
     UNSAFE_CWE120_SINKS,
 )
 
@@ -97,23 +101,23 @@ def generate_quantized_patch(prompt: str, tokenizer, model) -> Optional[str]:
         return None
 
 
-def _extract_struct_field_sizes(code: str, macros: Dict[str, int]) -> Dict[str, int]:
-    """Extracts char/byte array capacities declared inside C struct definitions."""
-    field_sizes: Dict[str, int] = {}
-    for struct_m in re.finditer(r'\bstruct\b[^{;]*\{([^}]*)\}', code, re.DOTALL):
-        body = struct_m.group(1)
-        field_sizes.update(_extract_buffer_sizes(body, macros))
-    return field_sizes
-
-
 def _resolve_target_capacity(
     target_expr: str,
     func_buffers: Dict[str, int],
     struct_fields: Dict[str, int],
     func_aliases: Optional[Dict[str, str]] = None,
+    struct_fields_by_type: Optional[Dict[str, Dict[str, int]]] = None,
+    struct_var_types: Optional[Dict[str, str]] = None,
 ) -> Optional[int]:
     """Resolves buffer capacity for a local/global variable, local alias, or struct field."""
-    _, cap = _lookup_dest_buffer(target_expr, func_buffers, struct_fields, func_aliases)
+    _, cap = _lookup_dest_buffer(
+        target_expr,
+        func_buffers,
+        struct_fields,
+        func_aliases,
+        struct_fields_by_type=struct_fields_by_type,
+        struct_var_types=struct_var_types,
+    )
     return cap
 
 
@@ -185,30 +189,69 @@ def _find_call_span(text: str, pattern: re.Pattern) -> Optional[Tuple[str, int, 
     return None
 
 
-def _extract_sink_call_at_line(code: str, sink_line: Optional[int]) -> Tuple[Optional[str], List[str]]:
-    """Extracts the unsafe sink function name and arguments at sink_line."""
+def _extract_sink_call_span_at_line(
+    code: str,
+    sink_line: Optional[int],
+) -> Tuple[Optional[str], List[str], Optional[int], Optional[int]]:
+    """Extracts (sink_name, args, start_line, end_line) for the unsafe call at/spanning sink_line."""
     lines = code.splitlines()
-    sink_names = sorted(UNSAFE_CWE120_SINKS | {"printf", "malloc", "calloc"})
-    pattern = re.compile(r'\b(' + "|".join(sink_names) + r')\s*\(')
+    sink_names = UNSAFE_CWE120_SINKS | {"printf", "fprintf", "malloc", "calloc"}
+    pattern = re.compile(r'\b(' + "|".join(sorted(sink_names)) + r')\s*\(')
+
+    if sink_line is not None:
+        try:
+            root = parse_code(code)
+            matches: List[Tuple[str, List[str], int, int]] = []
+
+            def _walk(node: ASTNode, stmt_end: Optional[int] = None) -> None:
+                if node.type_name == "expression_statement":
+                    non_semi = [c for c in node.children if c.type_name != ";"]
+                    if len(non_semi) == 1 and non_semi[0].type_name == "call_expression":
+                        _walk(non_semi[0], stmt_end=node.end_line)
+                        return
+                if node.type_name == "call_expression" and node.start_line <= sink_line <= node.end_line:
+                    callee, c_args = _extract_call_info(node)
+                    if callee in sink_names:
+                        end_l = max(node.end_line, stmt_end) if stmt_end is not None else node.end_line
+                        matches.append((callee, c_args, node.start_line, end_l))
+                for child in node.children:
+                    if child.start_line <= sink_line <= child.end_line:
+                        _walk(child)
+
+            _walk(root)
+            if matches:
+                # Prefer exact start_line match, then smallest enclosing span
+                matches.sort(key=lambda item: (0 if item[2] == sink_line else 1, item[3] - item[2]))
+                return matches[0]
+        except Exception:
+            pass
 
     if sink_line is not None and 1 <= sink_line <= len(lines):
         stmt_lines = []
-        for i in range(sink_line - 1, min(len(lines), sink_line + 4)):
-            stmt_lines.append(lines[i].strip())
+        end_idx = sink_line - 1
+        for i in range(sink_line - 1, len(lines)):
+            stmt_lines.append(re.sub(r'//.*', '', lines[i]).strip())
+            end_idx = i
             if ";" in lines[i]:
                 break
-        clean_text = re.sub(r'//.*', '', " ".join(stmt_lines))
+        clean_text = " ".join(stmt_lines)
         span = _find_call_span(clean_text, pattern)
         if span:
-            return span[0], _split_c_args(span[3])
+            return span[0], _split_c_args(span[3]), sink_line, end_idx + 1
 
-    for line in lines:
+    for idx, line in enumerate(lines, 1):
         clean_line = re.sub(r'//.*', '', line.strip())
         span = _find_call_span(clean_line, pattern)
         if span:
-            return span[0], _split_c_args(span[3])
+            return span[0], _split_c_args(span[3]), idx, idx
 
-    return None, []
+    return None, [], sink_line, sink_line
+
+
+def _extract_sink_call_at_line(code: str, sink_line: Optional[int]) -> Tuple[Optional[str], List[str]]:
+    """Extracts the unsafe sink function name and arguments at sink_line."""
+    callee, args, _, _ = _extract_sink_call_span_at_line(code, sink_line)
+    return callee, args
 
 
 def _strip_outer_c_parens(expr: str) -> str:
@@ -405,6 +448,47 @@ def _synthesize_bounded_scanf(
     return f"{repaired_call};"
 
 
+def _collect_orig_stmt_span(
+    lines: List[str],
+    start_line: Optional[int],
+    end_line: Optional[int],
+) -> Optional[str]:
+    if start_line is None or not (1 <= start_line <= len(lines)):
+        return None
+    end_l = end_line if (end_line is not None and end_line >= start_line) else start_line
+    end_l = min(end_l, len(lines))
+    chunk = [lines[i].strip() for i in range(start_line - 1, end_l)]
+    return "\n".join(chunk)
+
+
+def _synthesize_legacy_c_modernization(code: str, sink_line: Optional[int]) -> Optional[Tuple[str, int]]:
+    """Returns (modernized_header, header_end_line) for K&R or `void main` at sink_line."""
+    if sink_line is None:
+        return None
+    try:
+        root = parse_code(code)
+    except Exception:
+        return None
+
+    def _find_func(nodes: List[ASTNode]) -> Optional[ASTNode]:
+        for child in nodes:
+            if child.type_name == "function_definition" and child.start_line <= sink_line <= child.end_line:
+                return child
+            if child.type_name in ("preproc_ifdef", "preproc_if", "preproc_else", "preproc_elif", "linkage_specification"):
+                found = _find_func(child.children)
+                if found is not None:
+                    return found
+        return None
+
+    func_node = _find_func(root.children)
+    if func_node is None:
+        return None
+    legacy_info = inspect_legacy_c_signature(func_node, code)
+    if legacy_info is None or not (legacy_info["line"] <= sink_line <= legacy_info["end_line"]):
+        return None
+    return legacy_info["modern_header"], legacy_info["end_line"]
+
+
 def pure_python_cfg_fallback_generator(
     file_path: str,
     code: str,
@@ -412,9 +496,15 @@ def pure_python_cfg_fallback_generator(
     sink_line: Optional[int] = None,
 ) -> str:
     """Deterministic AST-guided C patch synthesizer with tree-sitter syntax validation."""
+    if cwe.upper() in ("C23-KR", "C23-MAIN", "ALL"):
+        legacy_patch = _synthesize_legacy_c_modernization(code, sink_line)
+        if legacy_patch is not None:
+            return legacy_patch[0]
+
     macros = _extract_macros(code)
-    global_buffers = _extract_buffer_sizes(code, macros)
-    struct_fields = _extract_struct_field_sizes(code, macros)
+    global_buffers = _extract_global_buffer_sizes(code, macros)
+    struct_fields_by_type, struct_fields = _extract_typed_struct_fields(code, macros)
+    struct_types = set(struct_fields_by_type.keys())
     func_code, ret_stmt, func_start_line = _get_enclosing_function_details(code, sink_line)
     rel_line = max(1, (sink_line or func_start_line) - func_start_line + 1) if sink_line is not None else None
     func_buffers, func_aliases = _extract_function_buffers_and_aliases(
@@ -423,17 +513,21 @@ def pure_python_cfg_fallback_generator(
         base_buffers=global_buffers,
         max_rel_line=rel_line,
     )
+    struct_var_types = _extract_struct_var_types(re.sub(r'\{[^{}]*\}', ' ', code), struct_types)
+    struct_var_types.update(_extract_struct_var_types(func_code, struct_types))
 
     lines = code.splitlines()
-    orig_stmt = lines[sink_line - 1].strip() if (sink_line is not None and 1 <= sink_line <= len(lines)) else None
+    sink_name, args, call_start_line, call_end_line = _extract_sink_call_span_at_line(code, sink_line)
+    orig_stmt = _collect_orig_stmt_span(lines, sink_line, call_end_line)
 
     # CWE-416 Use-After-Free remediation
     if cwe.upper() == "CWE-416" and orig_stmt:
-        m_free = re.match(r'^free\s*\(\s*([A-Za-z_]\w*)\s*\)\s*;', orig_stmt)
+        first_line_stmt = lines[sink_line - 1].strip() if (sink_line is not None and 1 <= sink_line <= len(lines)) else orig_stmt
+        m_free = re.match(r'^free\s*\(\s*([A-Za-z_]\w*)\s*\)\s*;', first_line_stmt)
         if m_free:
             ptr = m_free.group(1)
             return f"free({ptr});\n{ptr} = NULL;"
-        stmt_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', orig_stmt)
+        stmt_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', first_line_stmt)
         m_ptr = re.search(
             r'(?:\*\s*([A-Za-z_]\w*)\b|\b([A-Za-z_]\w*)\s*->|\b([A-Za-z_]\w*)\s*\[|\b(?:printf|fprintf|strcpy|memcpy|puts|strlen)\s*\([^;]*?\b([A-Za-z_]\w*)\b)',
             stmt_no_strings,
@@ -442,13 +536,12 @@ def pure_python_cfg_fallback_generator(
             ptr = next(g for g in m_ptr.groups() if g)
             return (
                 f"if ({ptr} != NULL) {{\n"
-                f"    {orig_stmt}\n"
+                f"    {first_line_stmt}\n"
                 f"}} else {{\n"
                 f'    fprintf(stderr, "Use-after-free prevented\\n");\n'
                 f"    {ret_stmt}\n"
                 f"}}"
             )
-    sink_name, args = _extract_sink_call_at_line(code, sink_line)
 
     # CWE-190 Integer overflow remediation for malloc/calloc
     if sink_name in ("malloc", "calloc") and cwe.upper() in ("CWE-190", "ALL"):
@@ -459,6 +552,8 @@ def pure_python_cfg_fallback_generator(
     # CWE-134 Format-string remediation
     if sink_name == "printf" and len(args) == 1 and cwe.upper() in ("CWE-134", "ALL"):
         return f'printf("%s", {args[0].strip()});'
+    if sink_name == "fprintf" and len(args) == 2 and cwe.upper() in ("CWE-134", "ALL"):
+        return f'fprintf({args[0].strip()}, "%s", {args[1].strip()});'
 
     if sink_name and args:
         if sink_name in ("scanf", "sscanf", "fscanf"):
@@ -472,7 +567,14 @@ def pure_python_cfg_fallback_generator(
         if dest_expr is None or dest_expr == "NULL":
             return orig_stmt or f"/* Unresolvable destination buffer for {sink_name} */"
 
-        buf_size = _resolve_target_capacity(dest_expr, func_buffers, struct_fields, func_aliases)
+        buf_size = _resolve_target_capacity(
+            dest_expr,
+            func_buffers,
+            struct_fields,
+            func_aliases,
+            struct_fields_by_type=struct_fields_by_type,
+            struct_var_types=struct_var_types,
+        )
         if buf_size is None:
             return orig_stmt or f"/* Unknown buffer capacity for {dest_expr} in {sink_name} */"
 
@@ -484,6 +586,19 @@ def pure_python_cfg_fallback_generator(
             return (
                 f"if ({len_fn}({src_var}) < {buf_size}) {{\n"
                 f"    {sink_name}({dest_expr}, {src_var});\n"
+                f"}} else {{\n"
+                f'    fprintf(stderr, "Buffer overflow prevented\\n");\n'
+                f"    {ret_stmt}\n"
+                f"}}"
+            )
+
+        if sink_name == "strncat" and len(args) >= 3:
+            src_var = args[1].strip()
+            if src_var.isdigit() or src_var == "NULL":
+                return orig_stmt or f"/* Invalid source argument {src_var} for {sink_name} */"
+            return (
+                f"if (strlen({dest_expr}) < {buf_size}) {{\n"
+                f"    strncat({dest_expr}, {src_var}, {buf_size} - strlen({dest_expr}) - 1);\n"
                 f"}} else {{\n"
                 f'    fprintf(stderr, "Buffer overflow prevented\\n");\n'
                 f"    {ret_stmt}\n"
@@ -529,16 +644,23 @@ def pure_python_cfg_fallback_generator(
     return orig_stmt or "/* Safe remediation patch applied */"
 
 
-def _validate_patched_code_syntax(code: str, patch_code: str, sink_line: Optional[int]) -> bool:
-    """Validates a line/header patch in enclosing C context using tree-sitter-c."""
+def _validate_patched_code_syntax(
+    code: str,
+    patch_code: str,
+    sink_line: Optional[int],
+    end_line: Optional[int] = None,
+) -> bool:
+    """Validates a line/span patch in enclosing C context using tree-sitter-c."""
     if sink_line is None or not HAS_TREE_SITTER:
         return False
     lines = code.splitlines()
     idx = sink_line - 1
     if not (0 <= idx < len(lines)):
         return False
+    end_idx = (end_line - 1) if (end_line is not None and end_line >= sink_line) else idx
+    end_idx = min(end_idx, len(lines) - 1)
     patched_lines = list(lines)
-    patched_lines[idx] = patch_code
+    patched_lines[idx:end_idx + 1] = [patch_code]
     patched_source = "\n".join(patched_lines)
     try:
         import tree_sitter
@@ -573,7 +695,10 @@ def generate_constrained_patch(
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             code = f.read()
 
+    _, _, _, call_end_line = _extract_sink_call_span_at_line(code, sink_line)
+    legacy_patch = _synthesize_legacy_c_modernization(code, sink_line) if cwe.upper() in ("C23-KR", "C23-MAIN", "ALL") else None
+    val_end_line = legacy_patch[1] if legacy_patch is not None else call_end_line
     patch = pure_python_cfg_fallback_generator(file_path, code, cwe, sink_line=sink_line)
-    if not validate_cfg_grammar(patch) and not _validate_patched_code_syntax(code, patch, sink_line):
+    if not validate_cfg_grammar(patch) and not _validate_patched_code_syntax(code, patch, sink_line, end_line=val_end_line):
         logger.warning("Generated candidate failed tree-sitter C syntax check.")
     return patch

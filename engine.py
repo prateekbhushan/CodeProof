@@ -6,7 +6,11 @@ from typing import Dict, Any, Optional, List, Tuple
 
 from slicer.pdg_slicer import pdg_backward_slice
 from generator.prompt_builder import build_patch_prompt
-from generator.constrained_gen import generate_constrained_patch
+from generator.constrained_gen import (
+    generate_constrained_patch,
+    _extract_sink_call_span_at_line,
+    _synthesize_legacy_c_modernization,
+)
 from verifier.c_sanitizer import verify_c_sanitizer
 from verifier.taint_tracer import verify_taint_tracer, scan_vulnerabilities
 from verifier.smt_prover import verify_smt_prover
@@ -79,6 +83,57 @@ def apply_patch(
     """
     patched, _ = apply_patch_with_span(original_code, patch_code, sink_line, end_line=end_line)
     return patched
+
+
+_STD_HEADER_IDENTIFIERS = [
+    ("#include <stdio.h>", "stdio.h", {"snprintf", "fgets", "printf", "fprintf", "scanf", "sscanf", "stdin", "stderr", "NULL"}),
+    ("#include <stdlib.h>", "stdlib.h", {"malloc", "calloc", "realloc", "free"}),
+    ("#include <string.h>", "string.h", {"strlen", "strncat", "strncpy", "memcpy", "memmove"}),
+    ("#include <stdint.h>", "stdint.h", {"SIZE_MAX"}),
+]
+
+
+def _strip_c_comments_and_strings(code: str) -> str:
+    """Strips comments, string/char literals, and #include lines for identifier scanning."""
+    no_includes = re.sub(r'^\s*#\s*include\b[^\n]*', '', code, flags=re.MULTILINE)
+    no_block_comments = re.sub(r'/\*.*?\*/', ' ', no_includes, flags=re.DOTALL)
+    no_line_comments = re.sub(r'//[^\n]*', ' ', no_block_comments)
+    return re.sub(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', ' ', no_line_comments)
+
+
+def inject_missing_standard_headers(code: str) -> str:
+    """Injects missing standard C headers required by identifiers in repaired code."""
+    lines = code.splitlines()
+    existing_headers: set = set()
+    last_include_idx: Optional[int] = None
+    include_re = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]')
+    for idx, line in enumerate(lines):
+        m = include_re.match(line)
+        if m:
+            existing_headers.add(m.group(1).strip())
+            last_include_idx = idx
+
+    used_idents = set(re.findall(r'\b[A-Za-z_]\w*\b', _strip_c_comments_and_strings(code)))
+    missing_includes = [
+        directive
+        for directive, header_name, idents in _STD_HEADER_IDENTIFIERS
+        if header_name not in existing_headers and (used_idents & idents)
+    ]
+    if not missing_includes:
+        return code
+
+    had_trailing_nl = code.endswith("\n")
+    if last_include_idx is not None:
+        new_lines = lines[:last_include_idx + 1] + missing_includes + lines[last_include_idx + 1:]
+    elif lines and lines[0].strip():
+        new_lines = missing_includes + [""] + lines
+    else:
+        new_lines = missing_includes + lines
+
+    result = "\n".join(new_lines)
+    if had_trailing_nl and not result.endswith("\n"):
+        result += "\n"
+    return result
 
 
 def generate_git_diff(original_code: str, patched_code: str, file_path: str) -> str:
@@ -236,7 +291,7 @@ def _repair_sink_in_code(
             file_path,
             patched_code,
             target_lines=target_lines,
-            use_semgrep=(not scoped_verification and cwe.upper() != "CWE-190"),
+            use_semgrep=(not scoped_verification and cwe.upper() not in ("CWE-190", "CWE-134", "C23-KR", "C23-MAIN")),
         )
 
         logger.info("Running symbolic verifier (Microsoft Z3 SMT Theorem Prover)...")
@@ -436,6 +491,9 @@ def run_multi_sink_apr_engine(
                 "error": str(exc),
             })
 
+    if verified_count > 0 and working_code != original_code:
+        working_code = inject_missing_standard_headers(working_code)
+
     diff_content = generate_git_diff(original_code, working_code, file_path)
 
     try:
@@ -525,6 +583,14 @@ def run_apr_engine(
         return {"success": False, "error": f"Target file does not exist or is not a regular file: {file_path}"}
 
     original_code = _read_source_file(file_path)
+    inferred_sink_name: Optional[str] = None
+    legacy_match = _synthesize_legacy_c_modernization(original_code, sink_line) if cwe.upper() in ("C23-KR", "C23-MAIN", "ALL") else None
+    if legacy_match is not None:
+        effective_end_line = legacy_match[1]
+        inferred_sink_name = "kr_function_def" if cwe.upper() == "C23-KR" else ("void_main" if cwe.upper() == "C23-MAIN" else None)
+    else:
+        _, _, _, inferred_end_line = _extract_sink_call_span_at_line(original_code, sink_line)
+        effective_end_line = inferred_end_line if (inferred_end_line is not None and inferred_end_line >= sink_line) else sink_line
 
     res = _repair_sink_in_code(
         file_path=file_path,
@@ -533,11 +599,13 @@ def run_apr_engine(
         cwe=cwe,
         max_retries=max_retries,
         use_skip_dynamic=use_skip_dynamic,
+        end_line=effective_end_line,
+        sink_name=inferred_sink_name,
         scoped_verification=False,
     )
 
     if res.get("success"):
-        patched_code = res["patched_code"]
+        patched_code = inject_missing_standard_headers(res["patched_code"])
         diff_content = generate_git_diff(original_code, patched_code, file_path)
         try:
             _write_text_file(output_path, diff_content if diff_content else patched_code)
