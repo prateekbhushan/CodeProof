@@ -12,7 +12,7 @@ CodeProof is an AST-guided neuro-symbolic Automated Program Repair (APR) and vul
    - **Dynamic Sanitizer (`c_sanitizer.py`)**: Compiles and runs `-fsanitize=address,undefined` via Docker (`clang:latest`) or host `clang`/`gcc`, or runs bounded simulation (`ASan: SIMULATED`) when `--skip-dynamic` / `--mock` is set or no compiler/entry point is available.
    - **Static Taint Tracer (`taint_tracer.py`)**: Confirms unguarded sink reachability is eliminated using Semgrep (when responsive) and the single-pass AST scanner.
    - **Symbolic Prover (`smt_prover.py`)**: Translates buffer guards, bounded calls, and allocation arithmetic into `z3-solver` constraints to prove bounds safety and reject off-by-one or integer-overflow bugs.
-4. **Unified Diff Preview & Overwrite Gate (`engine.py`, `cli/main.py`)**: Writes a unified diff (`patch.diff` by default), optionally writes a repaired copy (`--save-fixed` / `--repaired-out`), optionally opens a side-by-side VS Code diff (`--preview-diff`), and prompts `[y/N]` before overwriting the original source file (or auto-approves with `-y` / `--yes`).
+4. **Unified Diff Preview, Audit Report & Overwrite Gate (`engine.py`, `cli/main.py`)**: Writes a unified diff (`patch.diff` by default), optionally writes a repaired copy (`--save-fixed` / `--repaired-out`), optionally exports a structured Markdown security & modernization audit report (`--report-md`), optionally opens a side-by-side VS Code diff (`--preview-diff`), and prompts `[y/N]` before overwriting the original source file (or auto-approves with `-y` / `--yes`).
 
 ## Installation
 
@@ -39,8 +39,8 @@ codeproof -f path/to/target.c --save-fixed --preview-diff
 # Skip Clang/Docker ASan execution (reports ASan: SIMULATED in summary tables)
 codeproof -f path/to/target.c --save-fixed --skip-dynamic
 
-# Non-interactive mode (auto-approve overwriting the target file)
-codeproof -f path/to/target.c --save-fixed --skip-dynamic -y
+# Non-interactive mode (auto-approve overwriting the target file) and export Markdown audit report
+codeproof -f path/to/target.c --save-fixed --skip-dynamic --report-md audit.md -y
 
 # Single-sink mode at a specific 1-indexed line
 codeproof -f path/to/target.c -s 8 -c CWE-120 -o patch.diff
@@ -53,10 +53,13 @@ codeproof -f path/to/app.py --lang python --save-fixed --skip-dynamic
 
 ### C (Primary)
 - **CWE-120 / SEI CERT C (`STR31-C`, `ARR38-C`)**: `strcpy`, `strcat`, unbounded `strncat`, `sprintf`, `vsprintf`, `gets`, `memcpy`, `memmove`, and unbounded `%s` in `scanf` / `sscanf` / `fscanf` (including multi-line calls), while leaving bounded `snprintf`, `cap - strlen(dst) - 1` `strncat`, and `len <= cap` guarded `memcpy`/`memmove` untouched.
-- **Macro, Global, Struct & Alias Capacity Resolution**: Resolves numeric/parenthesized `#define` constants, file-scope global fixed arrays, same-file `struct` fields (`.` and `->`), `malloc` / `calloc` / `realloc` heap allocations, and intraprocedural pointer aliasing chains.
+- **Macro, Global, Struct, 2D Array & Call-Graph Capacity Resolution**: Resolves numeric/parenthesized `#define` constants, file-scope global fixed arrays, same-file `struct` fields (`.` and `->`), 2D `char` array row slices (`grid[i]`), `malloc` / `calloc` / `realloc` heap allocations, intraprocedural pointer aliasing chains, and same-file interprocedural call-graph parameter propagation (taking the conservative `min_cap` across all resolved callers and skipping mixed/unbounded callers).
+- **CWE-170 / SEI CERT `STR32-C` (`strncpy` Null-Termination)**: Detects `strncpy(dst, src, n)` missing explicit null-termination, clamps `n >= cap` to `cap - 1`, and appends `dst[<bound> - 1] = '\0';`, verified in Z3.
 - **CWE-134 / SEI CERT `FIO30-C` (Format Strings)**: Rewrites non-literal `printf(arg)` and `fprintf(stream, arg)` calls to `"%s"` format strings.
 - **CWE-190 (Integer Overflow)**: Multiplication and addition overflow in `malloc` and `calloc` size expressions, verified with Z3.
+- **CWE-415 (Double-Free)**: Detects unguarded duplicate `free(ptr);` calls without intervening reassignment or `NULL` reset and rewrites them to `if (ptr != NULL) { free(ptr); ptr = NULL; }`.
 - **CWE-416 (Use-After-Free)**: Pointer dereferences following `free()` without a `NULL` reset or guard.
+- **CWE-401 (`realloc` Self-Assignment Memory Leak)**: Detects `ptr = realloc(ptr, new_size);` and rewrites it to use a line-unique `void *tmp_realloc_<line>` temporary pointer with a `NULL` check preserving `ptr` on failure.
 - **C89/C99 -> C17/C23 Modernization & Header Injection**: Modernizes K&R function definitions and `void main(...)` signatures to typed C17/C23 prototypes, and injects missing standard headers (`<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<stdint.h>`) only when repairs are applied.
 
 ### Python (Experimental Adapter)
@@ -74,6 +77,8 @@ codeproof -f path/to/app.py --lang python --save-fixed --skip-dynamic
 
 ## Running Tests & Benchmarks
 
+Runs the 38-case accuracy benchmark suite (`Suite 1`) and the 5,200+ line 2006-era legacy C stress test (`Suite 2`):
+
 ```bash
 pytest -v tests/test_apr.py
 python benchmarks/run_c_benchmark.py
@@ -88,6 +93,6 @@ On Windows with the repository virtual environment:
 
 ## Current Scope & Future Work
 
-- **Interprocedural Analysis**: Cross-function pointer propagation and pointer-arithmetic offsets (e.g., `buf + 4`) are out of scope for automated rewriting and are safely skipped rather than patched with guessed bounds.
+- **Interprocedural Analysis**: Same-file call-graph resolution covers direct local arrays, `#define` macros, globals, and `struct` fields passed to pointer parameters; cross-translation-unit propagation, mixed/unbounded callers, and pointer-arithmetic offsets (e.g., `buf + 4`) are safely skipped rather than patched with guessed bounds.
 - **General Logic Bugs**: Patch synthesis and Z3 proofs target memory safety, integer allocation bounds, UAF guards, and specific Python AST sinks rather than arbitrary semantic bugs.
 - **Dynamic Sanitizer Execution**: Full live ASan/UBSan execution requires Docker (`clang:latest`) or host `clang`/`gcc` and a `main()` entry point; `--skip-dynamic`, `--mock`, and compilation-only targets report `ASan: SIMULATED` in verification output.

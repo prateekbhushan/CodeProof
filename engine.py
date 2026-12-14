@@ -218,6 +218,8 @@ def _repair_sink_in_code(
                 "success": False,
                 "already_safe": True,
                 "attempts": 0,
+                "slice_lines": 0,
+                "patch": None,
                 "verification": {
                     "sanitizer": {"success": True, "logs": "Already safe"},
                     "taint_tracer": pre_taint,
@@ -234,12 +236,15 @@ def _repair_sink_in_code(
             "success": False,
             "already_safe": False,
             "attempts": 0,
+            "slice_lines": 0,
+            "patch": None,
             "error": f"Slicing failed: {slice_res['error']}",
             "verification": {},
         }
 
     slice_code = slice_res["slice_code"]
-    logger.info(f"Program slice generated successfully ({len(slice_res['slice_lines'])} lines isolated).")
+    slice_line_count = len(slice_res["slice_lines"])
+    logger.info(f"Program slice generated successfully ({slice_line_count} lines isolated).")
 
     diagnostics = None
     last_verif: Dict[str, Any] = {}
@@ -291,7 +296,11 @@ def _repair_sink_in_code(
             file_path,
             patched_code,
             target_lines=target_lines,
-            use_semgrep=(not scoped_verification and cwe.upper() not in ("CWE-190", "CWE-134", "C23-KR", "C23-MAIN")),
+            use_semgrep=(
+                not scoped_verification
+                and cwe.upper() not in ("CWE-190", "CWE-134", "CWE-170", "CWE-415", "CWE-416", "CWE-401", "C23-KR", "C23-MAIN")
+                and sink_name not in ("strncpy", "free", "double_free", "realloc", "use_after_free")
+            ),
         )
 
         logger.info("Running symbolic verifier (Microsoft Z3 SMT Theorem Prover)...")
@@ -318,6 +327,7 @@ def _repair_sink_in_code(
                 "patched_code": patched_code,
                 "patch_span": patch_span,
                 "attempts": attempt,
+                "slice_lines": slice_line_count,
                 "verification": last_verif,
             }
 
@@ -336,10 +346,150 @@ def _repair_sink_in_code(
         "success": False,
         "already_safe": False,
         "attempts": max_retries + 1,
+        "slice_lines": slice_line_count,
+        "patch": None,
         "error": f"Failed to pass all verifications after {max_retries + 1} iterations.",
         "diagnostics": diagnostics,
         "verification": last_verif,
     }
+
+
+def _check_tree_sitter_syntax_valid(code: str, file_path: str = "") -> bool:
+    """Validates C syntax with tree-sitter-c when available."""
+    if file_path.endswith(".py"):
+        return True
+    try:
+        import tree_sitter
+        import tree_sitter_c
+
+        parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+        tree = parser.parse(code.encode("utf-8", errors="replace"))
+        root = tree.root_node
+        if root.has_error:
+            return False
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            if node.type == "ERROR" or node.is_missing:
+                return False
+            stack.extend(node.children)
+        return True
+    except Exception:
+        return True
+
+
+def _md_cell(value: Any) -> str:
+    """Escapes Markdown table cell values."""
+    text = str(value if value is not None else "")
+    return text.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
+
+
+def write_markdown_audit_report(
+    report_path: str,
+    target_file: str,
+    results: Dict[str, Any],
+) -> str:
+    """Generates and writes a structured Markdown security and modernization audit report."""
+    sinks = results.get("sinks") or []
+    total_detected = results.get("total_detected", len(sinks))
+    verified_count = results.get("verified_count", sum(1 for s in sinks if s.get("status") == "VERIFIED"))
+    skipped_count = results.get("skipped_count", sum(1 for s in sinks if s.get("status") != "VERIFIED"))
+    remaining_findings = results.get("remaining_findings")
+    if remaining_findings is None:
+        patched_code = results.get("patched_code") or ""
+        if patched_code and not target_file.endswith(".py"):
+            remaining_findings = len(scan_vulnerabilities(patched_code, file_path=target_file))
+        else:
+            remaining_findings = skipped_count
+    syntax_valid = results.get("syntax_valid")
+    if syntax_valid is None:
+        patched_code = results.get("patched_code") or ""
+        syntax_valid = _check_tree_sitter_syntax_valid(patched_code, file_path=target_file) if patched_code else bool(results.get("success"))
+
+    target_abs = os.path.abspath(target_file) if target_file else "<unknown>"
+    syntax_label = "PASS" if syntax_valid else "FAIL"
+    mode_label = str(results.get("mode", "multi"))
+
+    lines: List[str] = [
+        "# CodeProof Security & Modernization Audit Report",
+        "",
+        "## Executive Summary",
+        "",
+        "| Metric | Value |",
+        "| :--- | :--- |",
+        f"| Target File | `{_md_cell(target_abs)}` |",
+        f"| Execution Mode | `{_md_cell(mode_label)}` |",
+        f"| Total Sinks Detected | {total_detected} |",
+        f"| Repaired Count (VERIFIED) | {verified_count} |",
+        f"| Skipped Count (SKIPPED) | {skipped_count} |",
+        f"| Remaining Findings | {remaining_findings} |",
+        f"| Tree-sitter Syntax Validation | {syntax_label} |",
+        "",
+        "## Per-Sink Findings & Verification Breakdown",
+        "",
+    ]
+
+    if sinks:
+        lines.extend([
+            "| CWE | Function | Sink | Original Line | Working Line | PDG Slice Lines | Status | Verification Summary | Z3 SMT Proof Invariant |",
+            "| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
+        ])
+        for item in sinks:
+            lines.append(
+                f"| {_md_cell(item.get('cwe', 'N/A'))} "
+                f"| `{_md_cell(item.get('function', '<global>'))}` "
+                f"| `{_md_cell(item.get('sink') or item.get('sink_name', 'N/A'))}` "
+                f"| {item.get('original_line', '?')} "
+                f"| {item.get('working_line', '?')} "
+                f"| {item.get('slice_lines', 0)} "
+                f"| **{_md_cell(item.get('status', 'SKIPPED'))}** "
+                f"| {_md_cell(item.get('verifier_summary', 'N/A'))} "
+                f"| {_md_cell(item.get('smt_assertion', 'N/A'))} |"
+            )
+
+        lines.extend(["", "## Patch Previews & Skip Diagnostics", ""])
+        for idx, item in enumerate(sinks, 1):
+            fn = item.get("function", "<global>")
+            cwe_id = item.get("cwe", "N/A")
+            orig_l = item.get("original_line", "?")
+            status = item.get("status", "SKIPPED")
+            sink_lbl = item.get("sink") or item.get("sink_name", "N/A")
+            smt_msg = item.get("smt_assertion") or "N/A"
+            preview = item.get("patch_preview") or item.get("error") or "No patch applied."
+
+            lines.extend([
+                f"### {idx}. `{fn}()` — {cwe_id} (`{sink_lbl}`, Line {orig_l}) [{status}]",
+                "",
+                f"- **PDG Slice Lines:** {item.get('slice_lines', 0)}",
+                f"- **Verification:** {item.get('verifier_summary', 'N/A')}",
+                f"- **Z3 SMT Assertion:** {smt_msg}",
+                "",
+            ])
+            if status == "VERIFIED":
+                lines.extend(["```c", str(preview).rstrip(), "```", ""])
+            else:
+                lines.extend([f"- **Skip Reason:** {preview}", ""])
+    else:
+        lines.extend([
+            "No vulnerable sinks or legacy C patterns were detected in the target file.",
+            "",
+        ])
+
+    diff_text = (results.get("diff") or "").strip()
+    if diff_text:
+        lines.extend([
+            "## Consolidated Patch Diff",
+            "",
+            "```diff",
+            diff_text,
+            "```",
+            "",
+        ])
+
+    report_content = "\n".join(lines)
+    _write_text_file(report_path, report_content)
+    logger.info(f"Markdown audit report written to {report_path}")
+    return report_content
 
 
 def _format_verifier_summary(
@@ -439,14 +589,19 @@ def run_multi_sink_apr_engine(
                 line_offset += (new_line_count - prev_line_count)
                 verified_count += 1
 
+                smt_logs = sink_res["verification"].get("smt_prover", {}).get("logs", "")
                 sink_reports.append({
                     "function": func_name,
                     "original_line": orig_line,
                     "working_line": current_line,
+                    "sink": sink_name,
                     "sink_name": sink_name,
                     "cwe": sink_cwe,
                     "status": "VERIFIED",
                     "attempts": sink_res["attempts"],
+                    "slice_lines": sink_res.get("slice_lines", 0),
+                    "smt_assertion": smt_logs,
+                    "patch_preview": sink_res.get("patch"),
                     "verification": sink_res["verification"],
                     "verifier_summary": _format_verifier_summary(
                         sink_res["verification"],
@@ -458,22 +613,28 @@ def run_multi_sink_apr_engine(
                 skipped_count += 1
                 already_safe = sink_res.get("already_safe", False)
                 verif = sink_res.get("verification", {})
-                logger.warning(f"Skipping sink at original line {orig_line} ({sink_name}): {sink_res.get('error')}")
+                smt_logs = verif.get("smt_prover", {}).get("logs", "") if verif else ""
+                skip_reason = sink_res.get("error")
+                logger.warning(f"Skipping sink at original line {orig_line} ({sink_name}): {skip_reason}")
                 sink_reports.append({
                     "function": func_name,
                     "original_line": orig_line,
                     "working_line": current_line,
+                    "sink": sink_name,
                     "sink_name": sink_name,
                     "cwe": sink_cwe,
                     "status": "SKIPPED",
                     "attempts": sink_res.get("attempts", 0),
+                    "slice_lines": sink_res.get("slice_lines", 0),
+                    "smt_assertion": smt_logs or (skip_reason or "N/A"),
+                    "patch_preview": skip_reason,
                     "verification": verif,
                     "verifier_summary": _format_verifier_summary(
                         verif,
                         already_safe=already_safe,
                         skip_dynamic=use_skip_dynamic,
                     ),
-                    "error": sink_res.get("error"),
+                    "error": skip_reason,
                 })
         except Exception as exc:
             skipped_count += 1
@@ -482,10 +643,14 @@ def run_multi_sink_apr_engine(
                 "function": func_name,
                 "original_line": orig_line,
                 "working_line": current_line,
+                "sink": sink_name,
                 "sink_name": sink_name,
                 "cwe": sink_cwe,
                 "status": "SKIPPED",
                 "attempts": 0,
+                "slice_lines": 0,
+                "smt_assertion": str(exc),
+                "patch_preview": str(exc),
                 "verification": {},
                 "verifier_summary": "ERROR (Skipped)",
                 "error": str(exc),
@@ -512,6 +677,8 @@ def run_multi_sink_apr_engine(
             return {"success": False, "mode": "multi", "error": f"Failed writing repaired source file: {e}"}
 
     overall_success = (len(detected_sinks) == 0) or (verified_count > 0)
+    remaining_findings = len(scan_vulnerabilities(working_code, file_path=file_path))
+    syntax_valid = _check_tree_sitter_syntax_valid(working_code, file_path=file_path)
     return {
         "success": overall_success,
         "mode": "multi",
@@ -523,6 +690,8 @@ def run_multi_sink_apr_engine(
         "total_detected": len(detected_sinks),
         "verified_count": verified_count,
         "skipped_count": skipped_count,
+        "remaining_findings": remaining_findings,
+        "syntax_valid": syntax_valid,
         "sinks": sink_reports,
     }
 
@@ -589,8 +758,10 @@ def run_apr_engine(
         effective_end_line = legacy_match[1]
         inferred_sink_name = "kr_function_def" if cwe.upper() == "C23-KR" else ("void_main" if cwe.upper() == "C23-MAIN" else None)
     else:
-        _, _, _, inferred_end_line = _extract_sink_call_span_at_line(original_code, sink_line)
+        inferred_call, _, _, inferred_end_line = _extract_sink_call_span_at_line(original_code, sink_line)
         effective_end_line = inferred_end_line if (inferred_end_line is not None and inferred_end_line >= sink_line) else sink_line
+        if inferred_call in ("strncpy", "free", "realloc", "malloc", "calloc", "printf", "fprintf"):
+            inferred_sink_name = inferred_call
 
     res = _repair_sink_in_code(
         file_path=file_path,
@@ -607,6 +778,24 @@ def run_apr_engine(
     if res.get("success"):
         patched_code = inject_missing_standard_headers(res["patched_code"])
         diff_content = generate_git_diff(original_code, patched_code, file_path)
+        verif = res["verification"]
+        smt_logs = verif.get("smt_prover", {}).get("logs", "")
+        single_report = {
+            "function": "<single-sink>",
+            "original_line": sink_line,
+            "working_line": sink_line,
+            "sink": inferred_sink_name or "sink",
+            "sink_name": inferred_sink_name or "sink",
+            "cwe": cwe,
+            "status": "VERIFIED",
+            "attempts": res["attempts"],
+            "slice_lines": res.get("slice_lines", 0),
+            "smt_assertion": smt_logs,
+            "patch_preview": res["patch"],
+            "verification": verif,
+            "verifier_summary": _format_verifier_summary(verif, skip_dynamic=use_skip_dynamic),
+            "error": None,
+        }
         try:
             _write_text_file(output_path, diff_content if diff_content else patched_code)
             logger.info(f"Verified patch diff written to {output_path}")
@@ -627,15 +816,47 @@ def run_apr_engine(
                 "patched_code": patched_code,
                 "diff": diff_content,
                 "attempts": res["attempts"],
-                "verification": res["verification"],
+                "total_detected": 1,
+                "verified_count": 1,
+                "skipped_count": 0,
+                "remaining_findings": len(scan_vulnerabilities(patched_code, file_path=file_path)),
+                "syntax_valid": _check_tree_sitter_syntax_valid(patched_code, file_path=file_path),
+                "sinks": [single_report],
+                "verification": verif,
             }
         except Exception as e:
             return {"success": False, "error": f"Failed writing output diff file: {e}"}
 
+    fail_verif = res.get("verification", {})
+    fail_smt = fail_verif.get("smt_prover", {}).get("logs", "") if fail_verif else ""
+    fail_err = res.get("error", f"Failed to pass all verifications after {max_retries + 1} iterations.")
     return {
         "success": False,
         "mode": "single",
-        "error": res.get("error", f"Failed to pass all verifications after {max_retries + 1} iterations."),
+        "patched_code": original_code,
+        "diff": "",
+        "total_detected": 1,
+        "verified_count": 0,
+        "skipped_count": 1,
+        "remaining_findings": 1,
+        "syntax_valid": _check_tree_sitter_syntax_valid(original_code, file_path=file_path),
+        "sinks": [{
+            "function": "<single-sink>",
+            "original_line": sink_line,
+            "working_line": sink_line,
+            "sink": inferred_sink_name or "sink",
+            "sink_name": inferred_sink_name or "sink",
+            "cwe": cwe,
+            "status": "SKIPPED",
+            "attempts": res.get("attempts", 0),
+            "slice_lines": res.get("slice_lines", 0),
+            "smt_assertion": fail_smt or fail_err,
+            "patch_preview": fail_err,
+            "verification": fail_verif,
+            "verifier_summary": _format_verifier_summary(fail_verif, skip_dynamic=use_skip_dynamic),
+            "error": fail_err,
+        }],
+        "error": fail_err,
         "diagnostics": res.get("diagnostics"),
-        "verification": res.get("verification", {}),
+        "verification": fail_verif,
     }

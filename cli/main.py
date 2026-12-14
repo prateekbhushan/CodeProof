@@ -23,7 +23,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from adapters import get_adapter
-from engine import run_apr_engine
+from engine import run_apr_engine, write_markdown_audit_report
 
 console = Console(force_terminal=True, color_system="truecolor")
 
@@ -183,6 +183,13 @@ def _confirm_and_apply_overwrite(
     default=False,
     help="Open a side-by-side VS Code diff (code --diff) before prompting to overwrite."
 )
+@click.option(
+    "--report-md",
+    required=False,
+    default=None,
+    type=click.Path(dir_okay=False, writable=True),
+    help="Export a structured Markdown security & modernization audit report."
+)
 def main(
     file: str,
     sink_line: Optional[int],
@@ -195,6 +202,7 @@ def main(
     yes: bool,
     lang: Optional[str],
     preview_diff: bool,
+    report_md: Optional[str],
 ):
     """
     CodeProof: End-to-end AST-guided neuro-symbolic Automated Program Repair (APR) CLI framework.
@@ -323,6 +331,9 @@ def main(
         console.print(f"[bold green]Consolidated Patch Diff Exported To:[/bold green] [yellow]{os.path.abspath(output)}[/yellow]")
         if results.get("fixed_output_path"):
             console.print(f"[bold green]Repaired C Source Exported To:[/bold green] [yellow]{os.path.abspath(results['fixed_output_path'])}[/yellow]")
+        if report_md:
+            write_markdown_audit_report(report_md, file, results)
+            console.print(f"[bold green]Markdown Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(report_md)}[/yellow]")
         console.print()
 
         diff_text = results.get("diff") or ""
@@ -353,6 +364,9 @@ def main(
         console.print(f"[bold green]Verified Patch Diff Exported To:[/bold green] [yellow]{os.path.abspath(output)}[/yellow]")
         if results.get("fixed_output_path"):
             console.print(f"[bold green]Repaired C Source Exported To:[/bold green] [yellow]{os.path.abspath(results['fixed_output_path'])}[/yellow]")
+        if report_md:
+            write_markdown_audit_report(report_md, file, results)
+            console.print(f"[bold green]Markdown Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(report_md)}[/yellow]")
         console.print()
 
         # Syntax Highlighted Patch Diff
@@ -403,6 +417,9 @@ def main(
                 title="Diagnostic Verification Logs",
                 border_style="red"
             ))
+        if report_md:
+            write_markdown_audit_report(report_md, file, results)
+            console.print(f"[bold green]Markdown Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(report_md)}[/yellow]")
         sys.exit(1)
 
 

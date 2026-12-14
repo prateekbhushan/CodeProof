@@ -283,6 +283,7 @@ def _extract_function_buffers_and_aliases(
     macros: Dict[str, int],
     base_buffers: Optional[Dict[str, int]] = None,
     max_rel_line: Optional[int] = None,
+    include_heap: bool = True,
 ) -> Tuple[Dict[str, int], Dict[str, str]]:
     """
     Sequentially extracts buffer capacities and local pointer aliases within a single function scope.
@@ -292,8 +293,11 @@ def _extract_function_buffers_and_aliases(
     aliases: Dict[str, str] = {}
     in_block_comment = False
 
+    stack_2d_re = re.compile(
+        r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]*?)\s*\]\s*\[\s*([^\[\];]+?)\s*\]'
+    )
     stack_re = re.compile(
-        r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]+?)\s*\]'
+        r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]+?)\s*\](?!\s*\[)'
     )
     malloc_re = re.compile(
         r'\b([A-Za-z_]\w*)\s*=\s*(?:\([^)]*\)\s*)?(?:malloc|realloc)\s*\(([^;]+?)\)\s*;'
@@ -328,9 +332,22 @@ def _extract_function_buffers_and_aliases(
         clean = re.sub(r'//.*', '', stripped).strip()
         matched_alloc_or_stack = False
 
+        for m in stack_2d_re.finditer(clean):
+            name, rows_expr, cols_expr = m.group(1), m.group(2).strip(), m.group(3).strip()
+            rows_ok = (not rows_expr) or ((_resolve_size_token(rows_expr, macros) or 0) > 0)
+            cols_val = _resolve_size_token(cols_expr, macros)
+            buffers.pop(name, None)
+            aliases.pop(name, None)
+            if rows_ok and cols_val is not None and cols_val > 0:
+                buffers[f"{name}[]"] = cols_val
+            else:
+                buffers.pop(f"{name}[]", None)
+            matched_alloc_or_stack = True
+
         for m in stack_re.finditer(clean):
             val = _resolve_size_token(m.group(2), macros)
             name = m.group(1)
+            buffers.pop(f"{name}[]", None)
             if val is not None:
                 buffers[name] = val
             else:
@@ -338,26 +355,27 @@ def _extract_function_buffers_and_aliases(
             aliases.pop(name, None)
             matched_alloc_or_stack = True
 
-        for m in malloc_re.finditer(clean):
-            name, arg_s = m.group(1), m.group(2).split(",")[-1]
-            val = _resolve_size_token(arg_s, macros)
-            if val is not None:
-                buffers[name] = val
-            else:
-                buffers.pop(name, None)
-            aliases.pop(name, None)
-            matched_alloc_or_stack = True
+        if include_heap:
+            for m in malloc_re.finditer(clean):
+                name, arg_s = m.group(1), m.group(2).split(",")[-1]
+                val = _resolve_size_token(arg_s, macros)
+                if val is not None:
+                    buffers[name] = val
+                else:
+                    buffers.pop(name, None)
+                aliases.pop(name, None)
+                matched_alloc_or_stack = True
 
-        for m in calloc_re.finditer(clean):
-            name = m.group(1)
-            cnt = _resolve_size_token(m.group(2), macros)
-            sz = 1 if _is_sizeof_byte_type(m.group(3)) else _resolve_size_token(m.group(3), macros)
-            if cnt is not None and sz is not None:
-                buffers[name] = cnt * sz
-            else:
-                buffers.pop(name, None)
-            aliases.pop(name, None)
-            matched_alloc_or_stack = True
+            for m in calloc_re.finditer(clean):
+                name = m.group(1)
+                cnt = _resolve_size_token(m.group(2), macros)
+                sz = 1 if _is_sizeof_byte_type(m.group(3)) else _resolve_size_token(m.group(3), macros)
+                if cnt is not None and sz is not None:
+                    buffers[name] = cnt * sz
+                else:
+                    buffers.pop(name, None)
+                aliases.pop(name, None)
+                matched_alloc_or_stack = True
 
         if matched_alloc_or_stack:
             continue
@@ -412,9 +430,19 @@ def _resolve_size_token(tok: str, macros: Dict[str, int]) -> Optional[int]:
 
 
 def _extract_buffer_sizes(text: str, macros: Dict[str, int]) -> Dict[str, int]:
-    """Extracts static stack array sizes and dynamic heap allocation capacities (malloc/calloc/realloc)."""
+    """Extracts static stack array sizes (1D & 2D row capacities) and dynamic heap allocation capacities."""
     buffers: Dict[str, int] = {}
-    for m in re.finditer(r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]+?)\s*\]', text):
+    for m in re.finditer(
+        r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]*?)\s*\]\s*\[\s*([^\[\];]+?)\s*\]',
+        text,
+    ):
+        rows_expr, cols_expr = m.group(2).strip(), m.group(3).strip()
+        rows_ok = (not rows_expr) or ((_resolve_size_token(rows_expr, macros) or 0) > 0)
+        cols_val = _resolve_size_token(cols_expr, macros)
+        if rows_ok and cols_val is not None and cols_val > 0:
+            buffers[f"{m.group(1)}[]"] = cols_val
+
+    for m in re.finditer(r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]+?)\s*\](?!\s*\[)', text):
         val = _resolve_size_token(m.group(2), macros)
         if val is not None:
             buffers[m.group(1)] = val
@@ -557,10 +585,415 @@ def _get_scanf_target_var(callee: str, args: List[str]) -> Optional[str]:
             pos = fmt_idx + 1 + conv_idx
             if pos < len(args):
                 cleaned = re.sub(r'^&\s*', '', args[pos].strip())
-                m_id = re.match(r'^([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)', cleaned)
+                m_id = re.match(r'^([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?(?:\s*\[\s*[^\[\]]+\s*\])?)', cleaned)
                 return m_id.group(1) if m_id else None
         conv_idx += 1
     return None
+
+
+_PARAM_DECL_TYPES = (
+    "identifier",
+    "pointer_declarator",
+    "array_declarator",
+    "function_declarator",
+    "parenthesized_declarator",
+)
+
+_WRAPPER_CONTAINER_TYPES = (
+    "preproc_ifdef",
+    "preproc_if",
+    "preproc_else",
+    "preproc_elif",
+    "linkage_specification",
+)
+
+
+def _find_enclosing_function_node(root: ASTNode, line_num: int) -> Optional[ASTNode]:
+    """Finds the function_definition AST node enclosing `line_num`."""
+    for child in root.children:
+        if child.type_name == "function_definition" and child.start_line <= line_num <= child.end_line:
+            return child
+        if child.type_name in _WRAPPER_CONTAINER_TYPES:
+            found = _find_enclosing_function_node(child, line_num)
+            if found is not None:
+                return found
+    return None
+
+
+def _is_pointer_or_unsized_array_declarator(node: ASTNode) -> bool:
+    """Returns True if a parameter declarator represents a pointer or unsized array parameter."""
+    if node.type_name == "pointer_declarator":
+        return True
+    if node.type_name == "array_declarator":
+        has_size = any(
+            c.type_name not in ("identifier", "[", "]", "type_qualifier")
+            for c in node.children[1:]
+        )
+        return not has_size
+    if node.type_name == "parenthesized_declarator":
+        for child in node.children:
+            if _is_pointer_or_unsized_array_declarator(child):
+                return True
+    return False
+
+
+def build_same_file_call_graph(root: ASTNode) -> Dict[str, Any]:
+    """
+    Builds a lightweight same-file call graph from a parsed translation unit AST:
+      - func_params: func_name -> ordered parameter names
+      - func_pointer_params: func_name -> set of pointer parameter names
+      - call_sites: callee_name -> list of {caller, caller_node, args, line}
+    """
+    func_params: Dict[str, List[str]] = {}
+    func_pointer_params: Dict[str, Set[str]] = {}
+    duplicate_funcs: Set[str] = set()
+    call_sites: Dict[str, List[Dict[str, Any]]] = {}
+
+    def _index_func_params(func_node: ASTNode, func_name: str) -> None:
+        if func_name in func_params:
+            duplicate_funcs.add(func_name)
+            return
+        func_decl, _ = _find_function_declarator_node(func_node)
+        ordered: List[str] = []
+        ptr_params: Set[str] = set()
+        if func_decl is not None:
+            param_list = next((c for c in func_decl.children if c.type_name == "parameter_list"), None)
+            if param_list is not None:
+                param_decls = [c for c in param_list.children if c.type_name == "parameter_declaration"]
+                if param_decls:
+                    for pdecl in param_decls:
+                        dnode = next((c for c in pdecl.children if c.type_name in _PARAM_DECL_TYPES), None)
+                        if dnode is None:
+                            continue
+                        pname = _extract_declarator_ident(dnode)
+                        if pname:
+                            ordered.append(pname)
+                            if _is_pointer_or_unsized_array_declarator(dnode):
+                                ptr_params.add(pname)
+                else:
+                    kr_idents = [c.text.strip() for c in param_list.children if c.type_name == "identifier"]
+                    if kr_idents:
+                        ordered.extend(kr_idents)
+                        body_node = next((c for c in func_node.children if c.type_name == "compound_statement"), None)
+                        body_start_byte = body_node.start_byte if body_node is not None else float("inf")
+                        for decl in func_node.children:
+                            if decl.type_name == "declaration" and decl.start_byte < body_start_byte:
+                                for dchild in decl.children:
+                                    if dchild.type_name in _PARAM_DECL_TYPES:
+                                        pname = _extract_declarator_ident(dchild)
+                                        if pname in ordered and _is_pointer_or_unsized_array_declarator(dchild):
+                                            ptr_params.add(pname)
+        func_params[func_name] = ordered
+        func_pointer_params[func_name] = ptr_params
+
+    def _collect_calls(node: ASTNode, caller_name: str, caller_node: Optional[ASTNode]) -> None:
+        if node.type_name == "call_expression":
+            callee_name, args = _extract_call_info(node)
+            if callee_name:
+                call_sites.setdefault(callee_name, []).append({
+                    "caller": caller_name,
+                    "caller_node": caller_node,
+                    "args": args,
+                    "line": node.start_line,
+                })
+        for child in node.children:
+            _collect_calls(child, caller_name, caller_node)
+
+    def _walk_top(node: ASTNode) -> None:
+        if node.type_name == "function_definition":
+            fname = _extract_function_name(node)
+            _index_func_params(node, fname)
+            _collect_calls(node, fname, node)
+            return
+        for child in node.children:
+            _walk_top(child)
+
+    _walk_top(root)
+    return {
+        "func_params": func_params,
+        "func_pointer_params": func_pointer_params,
+        "duplicate_funcs": duplicate_funcs,
+        "call_sites": call_sites,
+    }
+
+
+def _clean_interproc_arg_expr(arg_expr: str) -> Optional[str]:
+    """Normalizes a caller argument expression to a local/global/struct buffer reference, rejecting pointer arithmetic."""
+    s = arg_expr.strip()
+    while s.startswith("(") and s.endswith(")"):
+        depth = 0
+        wraps_all = True
+        for i, ch in enumerate(s):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(s) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            s = s[1:-1].strip()
+        else:
+            break
+
+    m_cast = re.match(r'^\(\s*[A-Za-z_][\w\s\*]*\*\s*\)\s*(.+)$', s)
+    if m_cast:
+        s = m_cast.group(1).strip()
+        while s.startswith("(") and s.endswith(")"):
+            s = s[1:-1].strip()
+
+    m_elem_2d = re.match(r'^&\s*([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?\s*\[\s*[^\[\]]+\s*\])\s*\[\s*0\s*\]$', s)
+    if m_elem_2d:
+        s = m_elem_2d.group(1)
+    else:
+        m_elem = re.match(r'^&\s*([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)\s*\[\s*0\s*\]$', s)
+        if m_elem:
+            s = m_elem.group(1)
+
+    if not s or s in ("NULL", "stdin", "stdout", "stderr") or s.isdigit():
+        return None
+    if re.match(r'^[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?(?:\s*\[\s*[^\[\]]+\s*\])?$', s):
+        return s
+    return None
+
+
+def _is_var_reassigned_before_line(func_text: str, var_name: str, max_rel_line: Optional[int]) -> bool:
+    """Returns True if `var_name` itself is reassigned or pointer-incremented before max_rel_line."""
+    if not func_text or not var_name:
+        return False
+    in_block_comment = False
+    assign_pat = re.compile(rf'(?:^|[;{{}}])\s*(?:[A-Za-z_][\w\s\*]*\s+)?\b{re.escape(var_name)}\s*(?:\+=|-=|=(?!=))')
+    inc_pat = re.compile(rf'(?:\+\+|--)\s*\b{re.escape(var_name)}\b|\b{re.escape(var_name)}\s*(?:\+\+|--)')
+    for idx, line in enumerate(func_text.splitlines(), 1):
+        if max_rel_line is not None and idx > max_rel_line:
+            break
+        stripped = line.strip()
+        if in_block_comment:
+            if "*/" in stripped:
+                in_block_comment = False
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped:
+                in_block_comment = True
+            continue
+        if not stripped or stripped.startswith("//") or stripped.startswith("#"):
+            continue
+        clean = re.sub(r'//.*', '', stripped).strip()
+        if assign_pat.search(clean) or inc_pat.search(clean):
+            return True
+    return False
+
+
+def _resolve_interproc_param_capacity(
+    func_name: str,
+    param_name: str,
+    call_graph: Dict[str, Any],
+    macros: Dict[str, int],
+    global_buffers: Dict[str, int],
+    struct_fields_by_type: Dict[str, Dict[str, int]],
+    struct_fields: Dict[str, int],
+    global_var_types: Dict[str, str],
+) -> Optional[int]:
+    """
+    Sound same-file interprocedural parameter capacity resolution.
+    Returns min(cap_i) iff `func_name` has >= 1 call site in the file AND every
+    call site's argument at `param_name`'s index resolves to a positive capacity.
+    """
+    if not func_name or func_name in call_graph.get("duplicate_funcs", set()):
+        return None
+    params = call_graph.get("func_params", {}).get(func_name)
+    if not params or param_name not in params:
+        return None
+    if param_name not in call_graph.get("func_pointer_params", {}).get(func_name, set()):
+        return None
+
+    param_idx = params.index(param_name)
+    sites = call_graph.get("call_sites", {}).get(func_name, [])
+    if not sites:
+        return None
+
+    struct_types = set(struct_fields_by_type.keys())
+    func_ptr_params = call_graph.get("func_pointer_params", {})
+    caps: List[int] = []
+
+    for site in sites:
+        args = site.get("args", [])
+        if param_idx >= len(args):
+            return None
+        cleaned_arg = _clean_interproc_arg_expr(args[param_idx])
+        if not cleaned_arg:
+            return None
+
+        caller_node = site.get("caller_node")
+        caller_name = site.get("caller", "<global>")
+        base_globals = dict(global_buffers)
+        for p_shadow in func_ptr_params.get(caller_name, set()):
+            base_globals.pop(p_shadow, None)
+
+        if caller_node is not None:
+            rel_line = max(1, site["line"] - caller_node.start_line + 1)
+            caller_buffers, _ = _extract_function_buffers_and_aliases(
+                caller_node.text,
+                macros,
+                base_buffers=base_globals,
+                max_rel_line=rel_line,
+                include_heap=False,
+            )
+            caller_var_types = dict(global_var_types)
+            caller_var_types.update(_extract_struct_var_types(caller_node.text, struct_types))
+        else:
+            caller_buffers = base_globals
+            caller_var_types = dict(global_var_types)
+
+        _, cap = _lookup_dest_buffer(
+            cleaned_arg,
+            caller_buffers,
+            struct_fields,
+            func_aliases=None,
+            struct_fields_by_type=struct_fields_by_type,
+            struct_var_types=caller_var_types,
+        )
+        if cap is None or cap <= 0:
+            return None
+        caps.append(cap)
+
+    return min(caps) if caps else None
+
+
+def resolve_buffer_capacity(
+    dest_expr: Optional[str],
+    code: str,
+    func_name: Optional[str] = None,
+    sink_line: Optional[int] = None,
+    func_buffers: Optional[Dict[str, int]] = None,
+    struct_fields: Optional[Dict[str, int]] = None,
+    func_aliases: Optional[Dict[str, str]] = None,
+    struct_fields_by_type: Optional[Dict[str, Dict[str, int]]] = None,
+    struct_var_types: Optional[Dict[str, str]] = None,
+    macros: Optional[Dict[str, int]] = None,
+    global_buffers: Optional[Dict[str, int]] = None,
+    global_var_types: Optional[Dict[str, str]] = None,
+    call_graph: Optional[Dict[str, Any]] = None,
+    root: Optional[ASTNode] = None,
+    func_text: Optional[str] = None,
+    func_start_line: Optional[int] = None,
+) -> Tuple[Optional[str], Optional[int]]:
+    """
+    Shared buffer capacity lookup across taint_tracer, constrained_gen, and smt_prover.
+    Resolves local arrays/heap allocations, local aliases, struct fields, file-scope globals,
+    and sound same-file interprocedural pointer-parameter bounds (min across all callers).
+    """
+    if not dest_expr:
+        return None, None
+
+    eff_macros = macros if macros is not None else _extract_macros(code)
+    if struct_fields_by_type is None or struct_fields is None:
+        s_by_type, s_flat = _extract_typed_struct_fields(code, eff_macros)
+        struct_fields_by_type = s_by_type if struct_fields_by_type is None else struct_fields_by_type
+        struct_fields = s_flat if struct_fields is None else struct_fields
+    struct_types = set(struct_fields_by_type.keys())
+
+    eff_root = root
+    if eff_root is None and (func_buffers is None or global_buffers is None or global_var_types is None or call_graph is None):
+        try:
+            eff_root = parse_code(code)
+        except Exception:
+            eff_root = None
+
+    eff_global_buffers = (
+        global_buffers
+        if global_buffers is not None
+        else _extract_global_buffer_sizes(code, eff_macros, root=eff_root)
+    )
+
+    if global_var_types is None:
+        if eff_root is not None and eff_root.type_name == "translation_unit":
+            g_text = "\n".join(c.text for c in eff_root.children if c.type_name != "function_definition")
+        else:
+            g_text = _strip_brace_blocks(code)
+        eff_global_var_types = _extract_struct_var_types(re.sub(r'\{[^{}]*\}', ' ', g_text), struct_types)
+    else:
+        eff_global_var_types = global_var_types
+
+    enclosing_node: Optional[ASTNode] = None
+    if eff_root is not None and sink_line is not None and (func_name is None or func_buffers is None or func_text is None):
+        enclosing_node = _find_enclosing_function_node(eff_root, sink_line)
+
+    eff_func_name = func_name
+    if (not eff_func_name or eff_func_name == "<global>") and enclosing_node is not None:
+        eff_func_name = _extract_function_name(enclosing_node)
+
+    eff_func_text = func_text if func_text is not None else (enclosing_node.text if enclosing_node is not None else None)
+    eff_func_start = func_start_line if func_start_line is not None else (enclosing_node.start_line if enclosing_node is not None else None)
+
+    eff_func_buffers = func_buffers
+    eff_func_aliases = func_aliases
+    eff_var_types = dict(eff_global_var_types)
+    if struct_var_types is not None:
+        eff_var_types.update(struct_var_types)
+    elif eff_func_text:
+        eff_var_types.update(_extract_struct_var_types(eff_func_text, struct_types))
+
+    if eff_func_buffers is None:
+        if eff_func_text is not None:
+            rel_line = max(1, sink_line - eff_func_start + 1) if (sink_line is not None and eff_func_start is not None) else None
+            eff_func_buffers, local_aliases = _extract_function_buffers_and_aliases(
+                eff_func_text,
+                eff_macros,
+                base_buffers=eff_global_buffers,
+                max_rel_line=rel_line,
+            )
+            if eff_func_aliases is None:
+                eff_func_aliases = local_aliases
+        else:
+            eff_func_buffers = dict(eff_global_buffers)
+
+    dest_ident, local_cap = _lookup_dest_buffer(
+        dest_expr,
+        eff_func_buffers,
+        struct_fields,
+        eff_func_aliases,
+        struct_fields_by_type=struct_fields_by_type,
+        struct_var_types=eff_var_types,
+    )
+    if local_cap is not None:
+        return dest_ident, local_cap
+
+    # Interprocedural pointer-parameter resolution across same-file call sites
+    if eff_func_name and dest_ident and re.match(r'^[A-Za-z_]\w*$', dest_ident):
+        eff_cg = call_graph
+        if eff_cg is None and eff_root is not None:
+            eff_cg = build_same_file_call_graph(eff_root)
+        if eff_cg is not None:
+            rel_line = (
+                max(1, sink_line - eff_func_start + 1)
+                if (sink_line is not None and eff_func_start is not None)
+                else None
+            )
+            # Exclude parameter declaration line from reassignment check by starting after header
+            if eff_func_text and rel_line is not None:
+                body_idx = eff_func_text.find("{")
+                if body_idx != -1:
+                    header_lines = eff_func_text[:body_idx].count("\n")
+                    body_rel = rel_line - header_lines
+                    body_text = eff_func_text[body_idx:]
+                    if body_rel > 0 and _is_var_reassigned_before_line(body_text, dest_ident, body_rel):
+                        return dest_ident, None
+
+            inter_cap = _resolve_interproc_param_capacity(
+                eff_func_name,
+                dest_ident,
+                eff_cg,
+                eff_macros,
+                eff_global_buffers,
+                struct_fields_by_type,
+                struct_fields,
+                eff_global_var_types,
+            )
+            if inter_cap is not None:
+                return dest_ident, inter_cap
+
+    return dest_ident, None
 
 
 def resolve_buffer_capacity_for_target(
@@ -570,16 +1003,6 @@ def resolve_buffer_capacity_for_target(
     """Resolves the exact destination buffer capacity referenced within target_lines (or enclosing function)."""
     macros = _extract_macros(code)
     struct_fields_by_type, struct_fields = _extract_typed_struct_fields(code, macros)
-
-    if target_lines is None:
-        all_buffers = _extract_buffer_sizes(code, macros)
-        if all_buffers:
-            return next(iter(all_buffers.values()))
-        return next(iter(struct_fields.values())) if struct_fields else None
-
-    start_l, end_l = target_lines
-    lines = code.splitlines()
-    scoped_text = "\n".join(lines[max(0, start_l - 1):min(len(lines), end_l)])
 
     root: Optional[ASTNode] = None
     try:
@@ -594,35 +1017,81 @@ def resolve_buffer_capacity_for_target(
         if (root is not None and root.type_name == "translation_unit")
         else _strip_brace_blocks(code)
     )
-    var_types = _extract_struct_var_types(re.sub(r'\{[^{}]*\}', ' ', global_text), struct_types)
+    global_var_types = _extract_struct_var_types(re.sub(r'\{[^{}]*\}', ' ', global_text), struct_types)
+    sink_names = sorted(UNSAFE_CWE120_SINKS | {"snprintf", "vsnprintf", "fgets", "strncpy"})
+    call_pat = re.compile(r'\b(' + "|".join(sink_names) + r')\s*\(([^;]*)\)')
 
-    # Narrow to enclosing function if available
+    if target_lines is None:
+        if root is not None:
+            call_graph: Optional[Dict[str, Any]] = None
+
+            def _find_first_sink_cap(node: ASTNode, func_node: Optional[ASTNode]) -> Optional[int]:
+                nonlocal call_graph
+                curr_fn = node if node.type_name == "function_definition" else func_node
+                if node.type_name == "call_expression" and curr_fn is not None:
+                    callee, args = _extract_call_info(node)
+                    if callee in sink_names:
+                        dest_expr = None
+                        if callee in ("scanf", "sscanf", "fscanf"):
+                            dest_expr = _get_scanf_target_var(callee, args)
+                        elif args:
+                            dest_expr = re.sub(r'^&\s*', '', args[0].strip())
+                        if dest_expr:
+                            if call_graph is None:
+                                call_graph = build_same_file_call_graph(root)
+                            _, cap = resolve_buffer_capacity(
+                                dest_expr,
+                                code,
+                                func_name=_extract_function_name(curr_fn),
+                                sink_line=node.start_line,
+                                struct_fields=struct_fields,
+                                struct_fields_by_type=struct_fields_by_type,
+                                macros=macros,
+                                global_buffers=global_buffers,
+                                global_var_types=global_var_types,
+                                call_graph=call_graph,
+                                root=root,
+                                func_text=curr_fn.text,
+                                func_start_line=curr_fn.start_line,
+                            )
+                            if cap is not None:
+                                return cap
+                for child in node.children:
+                    res = _find_first_sink_cap(child, curr_fn)
+                    if res is not None:
+                        return res
+                return None
+
+            first_cap = _find_first_sink_cap(root, None)
+            if first_cap is not None:
+                return first_cap
+
+        all_buffers = _extract_buffer_sizes(code, macros)
+        if all_buffers:
+            return next(iter(all_buffers.values()))
+        return next(iter(struct_fields.values())) if struct_fields else None
+
+    start_l, end_l = target_lines
+    lines = code.splitlines()
+    scoped_text = "\n".join(lines[max(0, start_l - 1):min(len(lines), end_l)])
+
+    var_types = dict(global_var_types)
     func_buffers = dict(global_buffers)
     func_aliases: Dict[str, str] = {}
-    if root is not None:
-        def _find_enclosing(nodes: List[ASTNode]) -> Optional[ASTNode]:
-            for child in nodes:
-                if child.type_name == "function_definition" and child.start_line <= start_l <= child.end_line:
-                    return child
-                if child.type_name in ("preproc_ifdef", "preproc_if", "preproc_else", "preproc_elif", "linkage_specification"):
-                    found = _find_enclosing(child.children)
-                    if found is not None:
-                        return found
-            return None
+    enclosing = _find_enclosing_function_node(root, start_l) if root is not None else None
+    enclosing_name = _extract_function_name(enclosing) if enclosing is not None else None
 
-        enclosing = _find_enclosing(root.children)
-        if enclosing is not None:
-            rel_line = max(1, start_l - enclosing.start_line + 1)
-            func_buffers, func_aliases = _extract_function_buffers_and_aliases(
-                enclosing.text,
-                macros,
-                base_buffers=global_buffers,
-                max_rel_line=rel_line,
-            )
-            var_types.update(_extract_struct_var_types(enclosing.text, struct_types))
+    if enclosing is not None:
+        rel_line = max(1, start_l - enclosing.start_line + 1)
+        func_buffers, func_aliases = _extract_function_buffers_and_aliases(
+            enclosing.text,
+            macros,
+            base_buffers=global_buffers,
+            max_rel_line=rel_line,
+        )
+        var_types.update(_extract_struct_var_types(enclosing.text, struct_types))
 
-    sink_names = sorted(UNSAFE_CWE120_SINKS | {"snprintf", "vsnprintf", "fgets", "strncpy"})
-    call_m = re.search(r'\b(' + "|".join(sink_names) + r')\s*\(([^;]*)\)', scoped_text)
+    call_m = call_pat.search(scoped_text)
     if call_m:
         callee = call_m.group(1)
         args = _split_c_args(call_m.group(2))
@@ -633,16 +1102,30 @@ def resolve_buffer_capacity_for_target(
             dest_expr = re.sub(r'^&\s*', '', args[0].strip())
 
         if dest_expr:
-            _, resolved_cap = _lookup_dest_buffer(
+            dest_ident, resolved_cap = resolve_buffer_capacity(
                 dest_expr,
-                func_buffers,
-                struct_fields,
-                func_aliases,
+                code,
+                func_name=enclosing_name,
+                sink_line=start_l,
+                func_buffers=func_buffers,
+                struct_fields=struct_fields,
+                func_aliases=func_aliases,
                 struct_fields_by_type=struct_fields_by_type,
                 struct_var_types=var_types,
+                macros=macros,
+                global_buffers=global_buffers,
+                global_var_types=global_var_types,
+                root=root,
+                func_text=enclosing.text if enclosing is not None else None,
+                func_start_line=enclosing.start_line if enclosing is not None else None,
             )
             if resolved_cap is not None:
                 return resolved_cap
+            # Do not fall back to unrelated global buffers if dest_ident is a pointer parameter
+            if root is not None and enclosing_name and dest_ident:
+                cg = build_same_file_call_graph(root)
+                if dest_ident in cg.get("func_pointer_params", {}).get(enclosing_name, set()):
+                    return None
 
     return next(iter(func_buffers.values())) if func_buffers else None
 
@@ -1080,6 +1563,28 @@ def _lookup_dest_buffer(
                 )
                 return var, cap
         return var, None
+    m_field_row = re.match(r'^(([A-Za-z_]\w*)(?:->|\.)([A-Za-z_]\w*))\s*\[\s*[^\[\]]+\s*\]$', cleaned)
+    if m_field_row:
+        cap = _lookup_struct_field_cap(
+            m_field_row.group(2),
+            f"{m_field_row.group(3)}[]",
+            struct_fields,
+            func_aliases=func_aliases,
+            struct_fields_by_type=struct_fields_by_type,
+            struct_var_types=struct_var_types,
+        )
+        return cleaned, cap
+    m_row = re.match(r'^([A-Za-z_]\w*)\s*\[\s*[^\[\]]+\s*\]$', cleaned)
+    if m_row:
+        arr_name = m_row.group(1)
+        row_key = f"{arr_name}[]"
+        if row_key in func_buffers:
+            return cleaned, func_buffers[row_key]
+        if func_aliases and arr_name in func_aliases:
+            root_arr = _resolve_alias_target(arr_name, func_aliases)
+            if f"{root_arr}[]" in func_buffers:
+                return cleaned, func_buffers[f"{root_arr}[]"]
+        return cleaned, None
     m_field = re.match(r'^(([A-Za-z_]\w*)(?:->|\.)([A-Za-z_]\w*))$', cleaned)
     if m_field:
         cap = _lookup_struct_field_cap(
@@ -1225,6 +1730,149 @@ def _is_cwe190_guard_condition(
     return False
 
 
+def _resolve_strncpy_copy_len(
+    n_expr: str,
+    dst_expr: str,
+    buf_size: int,
+    macros: Dict[str, int],
+) -> Optional[int]:
+    """Resolves strncpy's 3rd argument (copy length) to a positive integer."""
+    dst_norm = re.sub(r'\s+', '', re.sub(r'^&\s*', '', dst_expr.strip()))
+    n_raw = n_expr.strip()
+    n_norm = re.sub(r'\s+', '', n_raw)
+    while n_norm.startswith("(") and n_norm.endswith(")"):
+        n_norm = n_norm[1:-1]
+    m_sizeof = re.match(rf'^sizeof\({re.escape(dst_norm)}\)(?:-(\d+))?$', n_norm)
+    if m_sizeof:
+        sub = int(m_sizeof.group(1)) if m_sizeof.group(1) else 0
+        val = buf_size - sub
+        return val if val > 0 else None
+    val = _resolve_size_token(n_raw, macros)
+    return val if (val is not None and val > 0) else None
+
+
+def _is_explicit_null_termination_stmt(
+    stmt_text: str,
+    dst_expr: str,
+    cap: int,
+    copy_len: int,
+    macros: Dict[str, int],
+) -> bool:
+    """Returns True if stmt_text explicitly null-terminates dst_expr within [0, cap - 1]."""
+    clean = re.sub(r'//.*', '', stmt_text)
+    clean = re.sub(r'/\*.*?\*/', '', clean, flags=re.DOTALL)
+    compact = re.sub(r'\s+', '', clean)
+    dst_norm = re.sub(r'\s+', '', re.sub(r'^&\s*', '', dst_expr.strip()))
+    m = re.match(rf'^{re.escape(dst_norm)}\[(.+?)\]=(?:0|\'\\0\'|\'\\x00\');?$', compact)
+    if not m:
+        return False
+    idx_norm = m.group(1)
+    while idx_norm.startswith("(") and idx_norm.endswith(")"):
+        idx_norm = idx_norm[1:-1]
+    m_sizeof = re.match(rf'^sizeof\({re.escape(dst_norm)}\)(?:-(\d+))?$', idx_norm)
+    if m_sizeof:
+        sub = int(m_sizeof.group(1)) if m_sizeof.group(1) else 0
+        idx_val: Optional[int] = cap - sub
+    else:
+        idx_val = _resolve_size_token(idx_norm, macros)
+    if idx_val is None:
+        return False
+    return 0 <= idx_val < cap and (idx_val <= copy_len or idx_val == cap - 1)
+
+
+def _extract_non_null_guarded_ptrs(cond_text: str, is_early_exit: bool = False) -> Set[str]:
+    """Extracts pointer expressions proved non-NULL by an if-condition (or early-exit negation)."""
+    guarded: Set[str] = set()
+    if not cond_text:
+        return guarded
+    cleaned = cond_text.strip()
+    while cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = cleaned[1:-1].strip()
+    sep = r'\s*\|\|\s*' if is_early_exit else r'\s*&&\s*'
+    ptr_re = r'([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)'
+    for part in re.split(sep, cleaned):
+        clause = part.strip()
+        while clause.startswith("(") and clause.endswith(")"):
+            clause = clause[1:-1].strip()
+        if not is_early_exit:
+            m = (
+                re.match(rf'^{ptr_re}\s*!=\s*(?:NULL|0)$', clause)
+                or re.match(rf'^(?:NULL|0)\s*!=\s*{ptr_re}$', clause)
+                or re.match(rf'^{ptr_re}$', clause)
+            )
+            if m:
+                p = re.sub(r'\s+', '', m.group(1))
+                if p not in ("NULL", "0", "1", "true", "false"):
+                    guarded.add(p)
+        else:
+            m = (
+                re.match(rf'^{ptr_re}\s*==\s*(?:NULL|0)$', clause)
+                or re.match(rf'^(?:NULL|0)\s*==\s*{ptr_re}$', clause)
+                or re.match(rf'^!\s*{ptr_re}$', clause)
+            )
+            if m:
+                p = re.sub(r'\s+', '', m.group(1))
+                if p not in ("NULL", "0", "1", "true", "false"):
+                    guarded.add(p)
+    return guarded
+
+
+def _branch_always_exits(branch_node: Optional[ASTNode]) -> bool:
+    """Returns True if an if/else branch terminates control flow via return/exit/abort."""
+    if branch_node is None:
+        return False
+    target = branch_node
+    if target.type_name == "else_clause":
+        stmts = [c for c in target.children if c.type_name != "else"]
+        if not stmts:
+            return False
+        target = stmts[0]
+    if target.type_name == "return_statement":
+        return True
+    if target.type_name == "compound_statement":
+        stmts = [c for c in target.children if c.type_name not in ("{", "}", "comment")]
+        if stmts and _branch_always_exits(stmts[-1]):
+            return True
+    if target.type_name == "expression_statement":
+        return bool(re.search(r'\b(?:exit|abort)\s*\(', target.text))
+    return False
+
+
+def _extract_realloc_self_assign(assign_node: ASTNode) -> Optional[Tuple[str, List[str]]]:
+    """Detects `ptr = realloc(ptr, new_size)` (including casts) and returns (ptr_expr, args)."""
+    if assign_node.type_name != "assignment_expression" or len(assign_node.children) < 3:
+        return None
+    lhs_node = assign_node.children[0]
+    op_node = assign_node.children[1]
+    if op_node.text.strip() != "=":
+        return None
+    rhs_node = assign_node.children[2]
+
+    def _find_call(n: ASTNode) -> Optional[ASTNode]:
+        if n.type_name == "call_expression":
+            return n
+        if n.type_name in ("parenthesized_expression", "cast_expression"):
+            for ch in n.children:
+                found = _find_call(ch)
+                if found is not None:
+                    return found
+        return None
+
+    call_node = _find_call(rhs_node)
+    if call_node is None:
+        return None
+    callee, args = _extract_call_info(call_node)
+    if callee != "realloc" or len(args) < 2:
+        return None
+
+    lhs_raw = lhs_node.text.strip()
+    lhs_norm = re.sub(r'\s+', '', lhs_raw)
+    arg0_norm = re.sub(r'\s+', '', args[0].strip())
+    if lhs_norm and lhs_norm == arg0_norm:
+        return lhs_raw, args
+    return None
+
+
 def _scan_ast_tree_sitter(
     root: ASTNode,
     code: str,
@@ -1238,6 +1886,7 @@ def _scan_ast_tree_sitter(
     struct_types = set(struct_fields_by_type.keys())
     global_decl_text = "\n".join(c.text for c in root.children if c.type_name != "function_definition")
     global_var_types = _extract_struct_var_types(re.sub(r'\{[^{}]*\}', ' ', global_decl_text), struct_types)
+    call_graph_cache: Optional[Dict[str, Any]] = None
     findings: List[Dict[str, Any]] = []
     seen_lines: set = set()
 
@@ -1250,13 +1899,17 @@ def _scan_ast_tree_sitter(
         func_start_line: int,
         func_text: str,
         func_var_types: Dict[str, str],
+        freed_ptrs: Set[str],
         stmt_end_line: Optional[int] = None,
+        following_stmts: Optional[List[ASTNode]] = None,
     ) -> None:
+        nonlocal call_graph_cache
         curr_func = func_name
         curr_buffers = func_buffers
         curr_func_start = func_start_line
         curr_func_text = func_text
         curr_var_types = func_var_types
+        curr_freed = freed_ptrs
 
         if node.type_name == "function_definition":
             if target_lines is not None and (node.end_line < target_lines[0] or node.start_line > target_lines[1]):
@@ -1267,6 +1920,7 @@ def _scan_ast_tree_sitter(
             curr_buffers, _ = _extract_function_buffers_and_aliases(node.text, macros, base_buffers=global_buffers)
             curr_var_types = dict(global_var_types)
             curr_var_types.update(_extract_struct_var_types(node.text, struct_types))
+            curr_freed = set()
 
             legacy_info = inspect_legacy_c_signature(node, code)
             if legacy_info is not None:
@@ -1304,8 +1958,10 @@ def _scan_ast_tree_sitter(
                     consequence_node = child
 
             cond_text = cond_node.text if cond_node else ""
+            freed_before = set(curr_freed)
             if cond_node is not None:
-                walk(cond_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types)
+                walk(cond_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, curr_freed)
+            cons_freed = set(freed_before)
             if consequence_node is not None:
                 walk(
                     consequence_node,
@@ -1316,14 +1972,32 @@ def _scan_ast_tree_sitter(
                     curr_func_start,
                     curr_func_text,
                     curr_var_types,
+                    cons_freed,
                 )
+            alt_freed = set(freed_before)
             if alternative_node is not None:
-                walk(alternative_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types)
+                walk(alternative_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, alt_freed)
+
+            guarded_non_null = _extract_non_null_guarded_ptrs(cond_text, is_early_exit=False)
+            if alternative_node is None:
+                if not _branch_always_exits(consequence_node):
+                    for gp in guarded_non_null:
+                        if gp in curr_freed and gp not in cons_freed:
+                            curr_freed.discard(gp)
+                    curr_freed.update(cons_freed)
+            else:
+                merged: Set[str] = set()
+                if not _branch_always_exits(consequence_node):
+                    merged |= cons_freed
+                if not _branch_always_exits(alternative_node):
+                    merged |= alt_freed
+                curr_freed.clear()
+                curr_freed.update(merged)
             return
 
         if node.type_name == "expression_statement":
             non_semi = [c for c in node.children if c.type_name != ";"]
-            if len(non_semi) == 1 and non_semi[0].type_name == "call_expression":
+            if len(non_semi) == 1 and non_semi[0].type_name in ("call_expression", "assignment_expression"):
                 walk(
                     non_semi[0],
                     curr_func,
@@ -1333,9 +2007,46 @@ def _scan_ast_tree_sitter(
                     curr_func_start,
                     curr_func_text,
                     curr_var_types,
+                    curr_freed,
                     stmt_end_line=node.end_line,
+                    following_stmts=following_stmts,
                 )
                 return
+
+        if node.type_name == "assignment_expression":
+            if node.children:
+                lhs_norm = re.sub(r'\s+', '', node.children[0].text.strip())
+                curr_freed.discard(lhs_norm)
+            realloc_info = _extract_realloc_self_assign(node)
+            if realloc_info is not None:
+                ptr_expr, r_args = realloc_info
+                cwe = "CWE-401"
+                if not cwe_filter or cwe_filter.upper() in (cwe, "ALL"):
+                    if node.start_line not in seen_lines:
+                        seen_lines.add(node.start_line)
+                        end_l = max(node.end_line, stmt_end_line) if stmt_end_line is not None else node.end_line
+                        findings.append({
+                            "line": node.start_line,
+                            "end_line": end_l,
+                            "start_col": node.start_col,
+                            "end_col": node.end_col,
+                            "function": curr_func,
+                            "sink_name": "realloc",
+                            "cwe": cwe,
+                            "code": node.text.strip(),
+                            "args": r_args,
+                            "buffer_var": ptr_expr,
+                            "buffer_size": None,
+                            "message": f"Potential CWE-401 memory leak: self-assigning realloc() to '{ptr_expr}' loses pointer on NULL.",
+                        })
+                return
+
+        if node.type_name == "declaration":
+            for ch in node.children:
+                if ch.type_name in _PARAM_DECL_TYPES or ch.type_name == "init_declarator":
+                    ident = _extract_declarator_ident(ch)
+                    if ident:
+                        curr_freed.discard(ident)
 
         if node.type_name == "call_expression":
             callee, args = _extract_call_info(node)
@@ -1345,7 +2056,7 @@ def _scan_ast_tree_sitter(
                     fmt_idx = 0 if callee == "scanf" else 1
                     if len(args) <= fmt_idx or not re.search(r'%(?!\d)l?s', args[fmt_idx]):
                         for child in node.children:
-                            walk(child, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types)
+                            walk(child, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, curr_freed)
                         return
                     raw_target = _get_scanf_target_var(callee, args)
                 else:
@@ -1370,6 +2081,27 @@ def _scan_ast_tree_sitter(
                     struct_fields_by_type=struct_fields_by_type,
                     struct_var_types=curr_var_types,
                 )
+                if buf_size is None and raw_target and curr_func and curr_func != "<global>":
+                    if call_graph_cache is None:
+                        call_graph_cache = build_same_file_call_graph(root)
+                    dest_ident, buf_size = resolve_buffer_capacity(
+                        raw_target,
+                        code,
+                        func_name=curr_func,
+                        sink_line=node.start_line,
+                        func_buffers=scoped_buffers,
+                        struct_fields=struct_fields,
+                        func_aliases=scoped_aliases,
+                        struct_fields_by_type=struct_fields_by_type,
+                        struct_var_types=curr_var_types,
+                        macros=macros,
+                        global_buffers=global_buffers,
+                        global_var_types=global_var_types,
+                        call_graph=call_graph_cache,
+                        root=root,
+                        func_text=curr_func_text,
+                        func_start_line=curr_func_start,
+                    )
 
                 is_guarded = any(
                     _is_guard_condition(
@@ -1402,6 +2134,104 @@ def _scan_ast_tree_sitter(
                                 "buffer_size": buf_size,
                                 "message": f"Unguarded {callee}() call without bounds check ({cwe}).",
                             })
+            elif callee == "strncpy" and len(args) >= 3:
+                raw_target = args[0].strip() if args else None
+                if curr_func_text:
+                    rel_line = max(1, node.start_line - curr_func_start + 1)
+                    scoped_buffers, scoped_aliases = _extract_function_buffers_and_aliases(
+                        curr_func_text,
+                        macros,
+                        base_buffers=global_buffers,
+                        max_rel_line=rel_line,
+                    )
+                else:
+                    scoped_buffers, scoped_aliases = curr_buffers, {}
+                dest_ident, buf_size = _lookup_dest_buffer(
+                    raw_target,
+                    scoped_buffers,
+                    struct_fields,
+                    scoped_aliases,
+                    struct_fields_by_type=struct_fields_by_type,
+                    struct_var_types=curr_var_types,
+                )
+                if buf_size is None and raw_target and curr_func and curr_func != "<global>":
+                    if call_graph_cache is None:
+                        call_graph_cache = build_same_file_call_graph(root)
+                    dest_ident, buf_size = resolve_buffer_capacity(
+                        raw_target,
+                        code,
+                        func_name=curr_func,
+                        sink_line=node.start_line,
+                        func_buffers=scoped_buffers,
+                        struct_fields=struct_fields,
+                        func_aliases=scoped_aliases,
+                        struct_fields_by_type=struct_fields_by_type,
+                        struct_var_types=curr_var_types,
+                        macros=macros,
+                        global_buffers=global_buffers,
+                        global_var_types=global_var_types,
+                        call_graph=call_graph_cache,
+                        root=root,
+                        func_text=curr_func_text,
+                        func_start_line=curr_func_start,
+                    )
+                if buf_size is not None and buf_size > 0 and raw_target:
+                    copy_len = _resolve_strncpy_copy_len(args[2], raw_target, buf_size, macros)
+                    if copy_len is not None:
+                        is_terminated = False
+                        dst_norm = re.sub(r'\s+', '', re.sub(r'^&\s*', '', raw_target))
+                        for next_stmt in (following_stmts or [])[:2]:
+                            if _is_explicit_null_termination_stmt(next_stmt.text, raw_target, buf_size, copy_len, macros):
+                                is_terminated = True
+                                break
+                            if re.search(rf'\b{re.escape(dst_norm)}\b', next_stmt.text):
+                                break
+                        if not is_terminated:
+                            cwe = "CWE-170"
+                            if not cwe_filter or cwe_filter.upper() in (cwe, "ALL"):
+                                if node.start_line not in seen_lines:
+                                    seen_lines.add(node.start_line)
+                                    findings.append({
+                                        "line": node.start_line,
+                                        "end_line": call_end_line,
+                                        "start_col": node.start_col,
+                                        "end_col": node.end_col,
+                                        "function": curr_func,
+                                        "sink_name": "strncpy",
+                                        "cwe": cwe,
+                                        "code": node.text.strip(),
+                                        "args": args,
+                                        "buffer_var": dest_ident,
+                                        "buffer_size": buf_size,
+                                        "message": f"Missing explicit null-terminator after strncpy() on '{dest_ident}' (CWE-170 / STR32-C).",
+                                    })
+            elif callee == "free" and len(args) == 1:
+                ptr_raw = args[0].strip()
+                ptr_norm = re.sub(r'\s+', '', ptr_raw)
+                if ptr_norm:
+                    non_null_ptrs: Set[str] = set()
+                    for g_cond, g_early in guard_conds:
+                        non_null_ptrs |= _extract_non_null_guarded_ptrs(g_cond, g_early)
+                    if ptr_norm in curr_freed and ptr_norm not in non_null_ptrs:
+                        cwe = "CWE-415"
+                        if not cwe_filter or cwe_filter.upper() in (cwe, "ALL"):
+                            if node.start_line not in seen_lines:
+                                seen_lines.add(node.start_line)
+                                findings.append({
+                                    "line": node.start_line,
+                                    "end_line": call_end_line,
+                                    "start_col": node.start_col,
+                                    "end_col": node.end_col,
+                                    "function": curr_func,
+                                    "sink_name": "free",
+                                    "cwe": cwe,
+                                    "code": node.text.strip(),
+                                    "args": args,
+                                    "buffer_var": ptr_raw,
+                                    "buffer_size": None,
+                                    "message": f"Potential CWE-415 double-free on '{ptr_raw}' without NULL guard or reset.",
+                                })
+                    curr_freed.add(ptr_norm)
             elif callee in ("malloc", "calloc"):
                 cwe190_info = _extract_cwe190_info(callee, args, macros)
                 if cwe190_info and not _is_cwe190_guard_condition(cwe190_guards, cwe190_info):
@@ -1467,8 +2297,25 @@ def _scan_ast_tree_sitter(
         if node.type_name == "compound_statement":
             block_guards = list(guard_conds)
             block_cwe190_guards = list(cwe190_guards)
+            stmt_children = [c for c in node.children if c.type_name not in ("{", "}", "comment")]
+            stmt_pos = 0
             for child in node.children:
-                walk(child, curr_func, curr_buffers, block_guards, block_cwe190_guards, curr_func_start, curr_func_text, curr_var_types)
+                next_stmts: Optional[List[ASTNode]] = None
+                if stmt_pos < len(stmt_children) and child is stmt_children[stmt_pos]:
+                    next_stmts = stmt_children[stmt_pos + 1:]
+                    stmt_pos += 1
+                walk(
+                    child,
+                    curr_func,
+                    curr_buffers,
+                    block_guards,
+                    block_cwe190_guards,
+                    curr_func_start,
+                    curr_func_text,
+                    curr_var_types,
+                    curr_freed,
+                    following_stmts=next_stmts,
+                )
                 if child.type_name == "if_statement":
                     has_early_exit = any(kw in child.text for kw in ("return", "exit(", "abort("))
                     if has_early_exit:
@@ -1479,9 +2326,9 @@ def _scan_ast_tree_sitter(
             return
 
         for child in node.children:
-            walk(child, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types)
+            walk(child, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, curr_freed)
 
-    walk(root, "<global>", dict(global_buffers), [], [], 1, "", dict(global_var_types))
+    walk(root, "<global>", dict(global_buffers), [], [], 1, "", dict(global_var_types), set())
     findings.sort(key=lambda item: item["line"])
     return findings
 

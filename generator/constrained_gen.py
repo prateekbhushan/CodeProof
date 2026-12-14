@@ -10,10 +10,14 @@ from verifier.taint_tracer import (
     _extract_typed_struct_fields,
     _extract_struct_var_types,
     _extract_function_buffers_and_aliases,
+    _extract_function_name,
     _extract_call_info,
+    _find_enclosing_function_node,
     _lookup_dest_buffer,
+    _resolve_strncpy_copy_len,
     _split_c_args,
     inspect_legacy_c_signature,
+    resolve_buffer_capacity,
     UNSAFE_CWE120_SINKS,
 )
 
@@ -108,8 +112,33 @@ def _resolve_target_capacity(
     func_aliases: Optional[Dict[str, str]] = None,
     struct_fields_by_type: Optional[Dict[str, Dict[str, int]]] = None,
     struct_var_types: Optional[Dict[str, str]] = None,
+    code: Optional[str] = None,
+    func_name: Optional[str] = None,
+    sink_line: Optional[int] = None,
+    macros: Optional[Dict[str, int]] = None,
+    global_buffers: Optional[Dict[str, int]] = None,
+    func_text: Optional[str] = None,
+    func_start_line: Optional[int] = None,
 ) -> Optional[int]:
-    """Resolves buffer capacity for a local/global variable, local alias, or struct field."""
+    """Resolves buffer capacity for a local/global variable, local alias, struct field, or caller parameter."""
+    if code is not None:
+        _, cap = resolve_buffer_capacity(
+            target_expr,
+            code,
+            func_name=func_name,
+            sink_line=sink_line,
+            func_buffers=func_buffers,
+            struct_fields=struct_fields,
+            func_aliases=func_aliases,
+            struct_fields_by_type=struct_fields_by_type,
+            struct_var_types=struct_var_types,
+            macros=macros,
+            global_buffers=global_buffers,
+            func_text=func_text,
+            func_start_line=func_start_line,
+        )
+        return cap
+
     _, cap = _lookup_dest_buffer(
         target_expr,
         func_buffers,
@@ -128,21 +157,21 @@ def _get_enclosing_function_details(code: str, sink_line: Optional[int]) -> Tupl
 
     try:
         root = parse_code(code)
-        for child in root.children:
-            if child.type_name == "function_definition" and child.start_line <= sink_line <= child.end_line:
-                header = child.text.splitlines()[0] if child.text else ""
-                ret_part = re.sub(r'[A-Za-z_]\w*\s*\(.*', '', header).strip()
-                if "*" in ret_part:
-                    ret_stmt = "return NULL;"
-                elif re.search(r'\bvoid\b', ret_part):
-                    ret_stmt = "return;"
-                elif re.search(r'\b(?:size_t|unsigned)\b', ret_part):
-                    ret_stmt = "return 0;"
-                elif ret_part:
-                    ret_stmt = "return -1;"
-                else:
-                    ret_stmt = "return;"
-                return child.text, ret_stmt, child.start_line
+        child = _find_enclosing_function_node(root, sink_line)
+        if child is not None:
+            header = child.text.splitlines()[0] if child.text else ""
+            ret_part = re.sub(r'[A-Za-z_]\w*\s*\(.*', '', header).strip()
+            if "*" in ret_part:
+                ret_stmt = "return NULL;"
+            elif re.search(r'\bvoid\b', ret_part):
+                ret_stmt = "return;"
+            elif re.search(r'\b(?:size_t|unsigned)\b', ret_part):
+                ret_stmt = "return 0;"
+            elif ret_part:
+                ret_stmt = "return -1;"
+            else:
+                ret_stmt = "return;"
+            return child.text, ret_stmt, child.start_line
     except Exception:
         pass
 
@@ -195,7 +224,7 @@ def _extract_sink_call_span_at_line(
 ) -> Tuple[Optional[str], List[str], Optional[int], Optional[int]]:
     """Extracts (sink_name, args, start_line, end_line) for the unsafe call at/spanning sink_line."""
     lines = code.splitlines()
-    sink_names = UNSAFE_CWE120_SINKS | {"printf", "fprintf", "malloc", "calloc"}
+    sink_names = UNSAFE_CWE120_SINKS | {"printf", "fprintf", "malloc", "calloc", "strncpy", "free", "realloc"}
     pattern = re.compile(r'\b(' + "|".join(sorted(sink_names)) + r')\s*\(')
 
     if sink_line is not None:
@@ -206,7 +235,7 @@ def _extract_sink_call_span_at_line(
             def _walk(node: ASTNode, stmt_end: Optional[int] = None) -> None:
                 if node.type_name == "expression_statement":
                     non_semi = [c for c in node.children if c.type_name != ";"]
-                    if len(non_semi) == 1 and non_semi[0].type_name == "call_expression":
+                    if len(non_semi) == 1 and non_semi[0].type_name in ("call_expression", "assignment_expression", "cast_expression"):
                         _walk(non_semi[0], stmt_end=node.end_line)
                         return
                 if node.type_name == "call_expression" and node.start_line <= sink_line <= node.end_line:
@@ -216,7 +245,7 @@ def _extract_sink_call_span_at_line(
                         matches.append((callee, c_args, node.start_line, end_l))
                 for child in node.children:
                     if child.start_line <= sink_line <= child.end_line:
-                        _walk(child)
+                        _walk(child, stmt_end=stmt_end)
 
             _walk(root)
             if matches:
@@ -400,6 +429,15 @@ def _synthesize_bounded_scanf(
     struct_fields: Dict[str, int],
     orig_stmt: Optional[str],
     func_aliases: Optional[Dict[str, str]] = None,
+    struct_fields_by_type: Optional[Dict[str, Dict[str, int]]] = None,
+    struct_var_types: Optional[Dict[str, str]] = None,
+    code: Optional[str] = None,
+    func_name: Optional[str] = None,
+    sink_line: Optional[int] = None,
+    macros: Optional[Dict[str, int]] = None,
+    global_buffers: Optional[Dict[str, int]] = None,
+    func_text: Optional[str] = None,
+    func_start_line: Optional[int] = None,
 ) -> Optional[str]:
     """Rewrites every unbounded %s specifier in scanf/sscanf/fscanf using each destination's capacity."""
     fmt_idx = 0 if sink_name == "scanf" else 1
@@ -421,7 +459,21 @@ def _synthesize_bounded_scanf(
         conv_idx += 1
 
         if spec_body in ("s", "ls") and arg_pos < len(args):
-            cap = _resolve_target_capacity(args[arg_pos], func_buffers, struct_fields, func_aliases)
+            cap = _resolve_target_capacity(
+                args[arg_pos],
+                func_buffers,
+                struct_fields,
+                func_aliases,
+                struct_fields_by_type=struct_fields_by_type,
+                struct_var_types=struct_var_types,
+                code=code,
+                func_name=func_name,
+                sink_line=sink_line,
+                macros=macros,
+                global_buffers=global_buffers,
+                func_text=func_text,
+                func_start_line=func_start_line,
+            )
             if cap is not None and cap > 1:
                 replaced_any = True
                 prefix = "l" if spec_body == "ls" else ""
@@ -506,6 +558,14 @@ def pure_python_cfg_fallback_generator(
     struct_fields_by_type, struct_fields = _extract_typed_struct_fields(code, macros)
     struct_types = set(struct_fields_by_type.keys())
     func_code, ret_stmt, func_start_line = _get_enclosing_function_details(code, sink_line)
+    func_name: Optional[str] = None
+    if sink_line is not None:
+        try:
+            enclosing_node = _find_enclosing_function_node(parse_code(code), sink_line)
+            if enclosing_node is not None:
+                func_name = _extract_function_name(enclosing_node)
+        except Exception:
+            func_name = None
     rel_line = max(1, (sink_line or func_start_line) - func_start_line + 1) if sink_line is not None else None
     func_buffers, func_aliases = _extract_function_buffers_and_aliases(
         func_code,
@@ -543,6 +603,36 @@ def pure_python_cfg_fallback_generator(
                 f"}}"
             )
 
+    # CWE-415 Double-Free remediation
+    if sink_name == "free" and len(args) == 1 and cwe.upper() in ("CWE-415", "ALL"):
+        ptr = args[0].strip()
+        if ptr and ptr != "NULL":
+            return (
+                f"if ({ptr} != NULL) {{\n"
+                f"    free({ptr});\n"
+                f"    {ptr} = NULL;\n"
+                f"}}"
+            )
+
+    # CWE-401 Self-assigning realloc() memory leak remediation
+    if sink_name == "realloc" and len(args) >= 2 and orig_stmt and cwe.upper() in ("CWE-401", "ALL"):
+        m_lhs = re.match(r'^\s*([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)\s*=', orig_stmt)
+        if m_lhs and re.sub(r'\s+', '', m_lhs.group(1)) == re.sub(r'\s+', '', args[0].strip()):
+            ptr_expr = m_lhs.group(1).strip()
+            new_sz = args[1].strip()
+            line_tag = sink_line if sink_line is not None else (call_start_line or 1)
+            tmp_name = f"tmp_realloc_{line_tag}"
+            return (
+                f"void *{tmp_name} = realloc({ptr_expr}, {new_sz});\n"
+                f"if ({tmp_name} == NULL) {{\n"
+                f'    fprintf(stderr, "Realloc failed\\n");\n'
+                f"    free({ptr_expr});\n"
+                f"    {ptr_expr} = NULL;\n"
+                f"}} else {{\n"
+                f"    {ptr_expr} = {tmp_name};\n"
+                f"}}"
+            )
+
     # CWE-190 Integer overflow remediation for malloc/calloc
     if sink_name in ("malloc", "calloc") and cwe.upper() in ("CWE-190", "ALL"):
         cwe190_patch = _synthesize_cwe190_patch(code, orig_stmt, sink_name, args, ret_stmt)
@@ -557,11 +647,27 @@ def pure_python_cfg_fallback_generator(
 
     if sink_name and args:
         if sink_name in ("scanf", "sscanf", "fscanf"):
-            bounded_scanf = _synthesize_bounded_scanf(sink_name, args, func_buffers, struct_fields, orig_stmt, func_aliases)
+            bounded_scanf = _synthesize_bounded_scanf(
+                sink_name,
+                args,
+                func_buffers,
+                struct_fields,
+                orig_stmt,
+                func_aliases,
+                struct_fields_by_type=struct_fields_by_type,
+                struct_var_types=struct_var_types,
+                code=code,
+                func_name=func_name,
+                sink_line=sink_line,
+                macros=macros,
+                global_buffers=global_buffers,
+                func_text=func_code,
+                func_start_line=func_start_line,
+            )
             return bounded_scanf or orig_stmt or f"/* Unresolvable scanf buffer capacity */"
 
         dest_raw = args[0].strip()
-        dest_match = re.match(r'^([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)$', dest_raw)
+        dest_match = re.match(r'^([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?(?:\s*\[\s*[^\[\]]+\s*\])?)$', dest_raw)
         dest_expr = dest_match.group(1) if dest_match else None
 
         if dest_expr is None or dest_expr == "NULL":
@@ -574,9 +680,33 @@ def pure_python_cfg_fallback_generator(
             func_aliases,
             struct_fields_by_type=struct_fields_by_type,
             struct_var_types=struct_var_types,
+            code=code,
+            func_name=func_name,
+            sink_line=sink_line,
+            macros=macros,
+            global_buffers=global_buffers,
+            func_text=func_code,
+            func_start_line=func_start_line,
         )
         if buf_size is None:
             return orig_stmt or f"/* Unknown buffer capacity for {dest_expr} in {sink_name} */"
+
+        if sink_name == "strncpy" and len(args) >= 3 and cwe.upper() in ("CWE-170", "ALL"):
+            src_var = args[1].strip()
+            n_expr = args[2].strip()
+            copy_len = _resolve_strncpy_copy_len(n_expr, dest_expr, buf_size, macros)
+            if copy_len is not None and buf_size > 0:
+                if copy_len >= buf_size:
+                    term_idx = buf_size - 1
+                    return (
+                        f"strncpy({dest_expr}, {src_var}, {term_idx});\n"
+                        f"{dest_expr}[{term_idx}] = '\\0';"
+                    )
+                term_idx = copy_len - 1
+                return (
+                    f"strncpy({dest_expr}, {src_var}, {n_expr});\n"
+                    f"{dest_expr}[{term_idx}] = '\\0';"
+                )
 
         if sink_name in ("strcpy", "wcscpy") and len(args) >= 2:
             src_var = args[1].strip()

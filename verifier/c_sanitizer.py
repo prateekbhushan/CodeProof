@@ -133,7 +133,7 @@ def dynamic_simulation_check(
                 }
 
         bounded_m = re.search(
-            r'\b(?:snprintf|vsnprintf|fgets)\s*\(\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?\s*,\s*(\d+)\s*,',
+            r'\b(?:snprintf|vsnprintf|fgets)\s*\(\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?(?:\s*\[[^\[\]]+\])?\s*,\s*(\d+)\s*,',
             scoped_code,
         )
         if bounded_m:

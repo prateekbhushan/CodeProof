@@ -1800,6 +1800,440 @@ def test_c_accuracy_benchmark_clears_96_percent():
     from benchmarks.run_c_benchmark import run_accuracy_benchmark
 
     metrics = run_accuracy_benchmark()
-    assert metrics["total"] == 28
+    assert metrics["total"] == 38
     assert metrics["syntax_errors"] == 0
     assert metrics["accuracy"] >= 96.0
+
+
+def test_interprocedural_single_caller_repair(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    code = """#include <stdio.h>
+#include <string.h>
+
+void copy_user(char *dst, const char *src) {
+    strcpy(dst, src);
+}
+
+int main(int argc, char **argv) {
+    char buf[48];
+    const char *raw = argc > 1 ? argv[1] : "ok";
+    copy_user(buf, raw);
+    printf("%s\\n", buf);
+    return 0;
+}
+"""
+    findings = scan_vulnerabilities(code, file_path="single_caller.c")
+    assert len(findings) == 1
+    assert findings[0]["function"] == "copy_user"
+    assert findings[0]["buffer_var"] == "dst"
+    assert findings[0]["buffer_size"] == 48
+
+    c_file = tmp_path / "single_caller.c"
+    c_file.write_text(code, encoding="utf-8")
+    diff_file = tmp_path / "single_caller.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert res["skipped_count"] == 0
+    assert "Z3: PASS" in res["sinks"][0]["verifier_summary"]
+
+    repaired = res["patched_code"]
+    assert "if (strlen(src) < 48)" in repaired
+    assert "strcpy(dst, src);" in repaired
+    assert scan_vulnerabilities(repaired, file_path=str(c_file)) == []
+    assert verify_symbolic(str(c_file), repaired)["success"] is True
+
+    parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    tree = parser.parse(repaired.encode("utf-8"))
+    assert not tree.root_node.has_error
+
+
+def test_interprocedural_multi_caller_minimum_bound(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    code = """#include <stdio.h>
+
+void format_entry(char *out, const char *val) {
+    sprintf(out, "%s", val);
+}
+
+void caller_large(const char *val) {
+    char a[64];
+    format_entry(a, val);
+}
+
+void caller_small(const char *val) {
+    char b[32];
+    format_entry(b, val);
+}
+"""
+    findings = scan_vulnerabilities(code, file_path="multi_caller.c")
+    assert len(findings) == 1
+    assert findings[0]["function"] == "format_entry"
+    assert findings[0]["buffer_var"] == "out"
+    assert findings[0]["buffer_size"] == 32
+
+    c_file = tmp_path / "multi_caller.c"
+    c_file.write_text(code, encoding="utf-8")
+    diff_file = tmp_path / "multi_caller.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert res["skipped_count"] == 0
+
+    repaired = res["patched_code"]
+    assert 'snprintf(out, 32, "%s", val);' in repaired
+    assert scan_vulnerabilities(repaired, file_path=str(c_file)) == []
+    assert verify_symbolic(str(c_file), repaired)["success"] is True
+
+    over_bound = repaired.replace("snprintf(out, 32,", "snprintf(out, 64,")
+    assert verify_symbolic(str(c_file), over_bound)["success"] is False
+
+    parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    tree = parser.parse(repaired.encode("utf-8"))
+    assert not tree.root_node.has_error
+
+
+def test_interprocedural_mixed_unresolved_caller_skipped(tmp_path):
+    code = """#include <string.h>
+
+void copy_mixed(char *dst, const char *src) {
+    strcpy(dst, src);
+}
+
+void caller_bounded(const char *src) {
+    char a[64];
+    copy_mixed(a, src);
+}
+
+void caller_unbounded(char *heap_ptr, const char *src) {
+    copy_mixed(heap_ptr, src);
+}
+"""
+    findings = scan_vulnerabilities(code, file_path="mixed_caller.c")
+    assert len(findings) == 1
+    assert findings[0]["function"] == "copy_mixed"
+    assert findings[0]["buffer_var"] == "dst"
+    assert findings[0]["buffer_size"] is None
+
+    c_file = tmp_path / "mixed_caller.c"
+    c_file.write_text(code, encoding="utf-8")
+    diff_file = tmp_path / "mixed_caller.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["verified_count"] == 0
+    assert res["skipped_count"] == 1
+    assert res["sinks"][0]["status"] == "SKIPPED"
+    assert res["patched_code"] == code
+
+
+def test_2d_array_row_capacity_resolution_and_repair(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    code = """#include <stdio.h>
+#include <string.h>
+
+#define MAX_ROWS 8
+#define ROW_LEN 40
+
+void write_row(int idx, const char *input) {
+    char grid[MAX_ROWS][ROW_LEN];
+    strcpy(grid[idx], input);
+}
+"""
+    findings = scan_vulnerabilities(code, file_path="grid2d.c")
+    assert len(findings) == 1
+    assert findings[0]["buffer_var"] == "grid[idx]"
+    assert findings[0]["buffer_size"] == 40
+
+    c_file = tmp_path / "grid2d.c"
+    c_file.write_text(code, encoding="utf-8")
+    diff_file = tmp_path / "grid2d.diff"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(diff_file),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert res["skipped_count"] == 0
+    assert "Z3: PASS" in res["sinks"][0]["verifier_summary"]
+
+    repaired = res["patched_code"]
+    assert "if (strlen(input) < 40)" in repaired
+    assert "strcpy(grid[idx], input);" in repaired
+    assert scan_vulnerabilities(repaired, file_path=str(c_file)) == []
+    assert verify_symbolic(str(c_file), repaired)["success"] is True
+
+    parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert not parser.parse(repaired.encode("utf-8")).root_node.has_error
+
+
+def test_cwe170_strncpy_null_terminator_detection_and_repair(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    vuln_code = """#include <string.h>
+
+void copy_tag(const char *input) {
+    char buf[32];
+    strncpy(buf, input, sizeof(buf));
+}
+"""
+    findings = scan_vulnerabilities(vuln_code, file_path="strncpy_vuln.c")
+    assert len(findings) == 1
+    assert findings[0]["cwe"] == "CWE-170"
+    assert findings[0]["sink_name"] == "strncpy"
+    assert findings[0]["buffer_size"] == 32
+
+    c_file = tmp_path / "strncpy_vuln.c"
+    c_file.write_text(vuln_code, encoding="utf-8")
+
+    # Single-sink mode routing check
+    single_res = run_apr_engine(
+        file_path=str(c_file),
+        sink_line=5,
+        cwe="CWE-170",
+        output_path=str(tmp_path / "strncpy_single.diff"),
+        skip_dynamic=True,
+    )
+    assert single_res["success"] is True
+    assert "strncpy(buf, input, 31);" in single_res["patched_code"]
+    assert "buf[31] = '\\0';" in single_res["patched_code"]
+
+    # Full-file multi-sink mode check
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "strncpy_multi.diff"),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert "Z3: PASS" in res["sinks"][0]["verifier_summary"]
+    repaired = res["patched_code"]
+    assert "strncpy(buf, input, 31);" in repaired
+    assert "buf[31] = '\\0';" in repaired
+    assert scan_vulnerabilities(repaired, file_path=str(c_file)) == []
+    assert verify_symbolic(str(c_file), repaired)["success"] is True
+
+    parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert not parser.parse(repaired.encode("utf-8")).root_node.has_error
+
+    # Already-terminated strncpy must remain untouched
+    safe_code = """#include <string.h>
+
+void copy_tag_safe(const char *input) {
+    char buf[32];
+    strncpy(buf, input, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\\0';
+}
+"""
+    assert scan_vulnerabilities(safe_code, file_path="strncpy_safe.c") == []
+    safe_file = tmp_path / "strncpy_safe.c"
+    safe_file.write_text(safe_code, encoding="utf-8")
+    safe_res = run_multi_sink_apr_engine(
+        file_path=str(safe_file),
+        output_path=str(tmp_path / "strncpy_safe.diff"),
+        skip_dynamic=True,
+    )
+    assert safe_res["total_detected"] == 0
+    assert safe_res["patched_code"] == safe_code
+
+
+def test_cwe415_double_free_detection_and_repair(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    vuln_code = """#include <stdlib.h>
+
+void cleanup_buf(char *p) {
+    free(p);
+    free(p);
+}
+"""
+    findings = scan_vulnerabilities(vuln_code, file_path="dfree.c")
+    assert len(findings) == 1
+    assert findings[0]["cwe"] == "CWE-415"
+    assert findings[0]["sink_name"] == "free"
+    assert findings[0]["line"] == 5
+
+    c_file = tmp_path / "dfree.c"
+    c_file.write_text(vuln_code, encoding="utf-8")
+
+    # Single-sink mode routing check
+    single_res = run_apr_engine(
+        file_path=str(c_file),
+        sink_line=5,
+        cwe="CWE-415",
+        output_path=str(tmp_path / "dfree_single.diff"),
+        skip_dynamic=True,
+    )
+    assert single_res["success"] is True
+    assert "if (p != NULL)" in single_res["patched_code"]
+    assert "p = NULL;" in single_res["patched_code"]
+
+    # Full-file multi-sink mode check
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "dfree_multi.diff"),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert "Z3: PASS" in res["sinks"][0]["verifier_summary"]
+    repaired = res["patched_code"]
+    assert "if (p != NULL) {" in repaired
+    assert "free(p);" in repaired
+    assert "p = NULL;" in repaired
+    assert scan_vulnerabilities(repaired, file_path=str(c_file)) == []
+    assert verify_symbolic(str(c_file), repaired)["success"] is True
+
+    parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert not parser.parse(repaired.encode("utf-8")).root_node.has_error
+
+    # Single free followed by p = NULL; must remain untouched
+    safe_code = """#include <stdlib.h>
+
+void cleanup_safe(char *p) {
+    free(p);
+    p = NULL;
+}
+"""
+    assert scan_vulnerabilities(safe_code, file_path="dfree_safe.c") == []
+    safe_file = tmp_path / "dfree_safe.c"
+    safe_file.write_text(safe_code, encoding="utf-8")
+    safe_res = run_multi_sink_apr_engine(
+        file_path=str(safe_file),
+        output_path=str(tmp_path / "dfree_safe.diff"),
+        skip_dynamic=True,
+    )
+    assert safe_res["total_detected"] == 0
+    assert safe_res["patched_code"] == safe_code
+
+
+def test_cwe401_realloc_self_assign_leak_detection_and_repair(tmp_path):
+    import tree_sitter
+    import tree_sitter_c
+
+    vuln_code = """void grow_buf(char *buf, size_t new_sz) {
+    buf = realloc(buf, new_sz);
+}
+"""
+    findings = scan_vulnerabilities(vuln_code, file_path="realloc_leak.c")
+    assert len(findings) == 1
+    assert findings[0]["cwe"] == "CWE-401"
+    assert findings[0]["sink_name"] == "realloc"
+    assert findings[0]["line"] == 2
+
+    c_file = tmp_path / "realloc_leak.c"
+    c_file.write_text(vuln_code, encoding="utf-8")
+
+    # Single-sink mode routing check (also verifies header injection)
+    single_res = run_apr_engine(
+        file_path=str(c_file),
+        sink_line=2,
+        cwe="CWE-401",
+        output_path=str(tmp_path / "realloc_single.diff"),
+        skip_dynamic=True,
+    )
+    assert single_res["success"] is True
+    assert "void *tmp_realloc_2 = realloc(buf, new_sz);" in single_res["patched_code"]
+    assert "#include <stdio.h>" in single_res["patched_code"]
+    assert "#include <stdlib.h>" in single_res["patched_code"]
+
+    # Full-file multi-sink mode check
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "realloc_multi.diff"),
+        skip_dynamic=True,
+        save_fixed=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert "Z3: PASS" in res["sinks"][0]["verifier_summary"]
+    repaired = res["patched_code"]
+    assert "void *tmp_realloc_2 = realloc(buf, new_sz);" in repaired
+    assert "if (tmp_realloc_2 == NULL)" in repaired
+    assert "free(buf);" in repaired
+    assert "buf = NULL;" in repaired
+    assert "buf = tmp_realloc_2;" in repaired
+    assert "#include <stdio.h>" in repaired
+    assert "#include <stdlib.h>" in repaired
+    assert scan_vulnerabilities(repaired, file_path=str(c_file)) == []
+    assert verify_symbolic(str(c_file), repaired)["success"] is True
+
+    parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_c.language()))
+    assert not parser.parse(repaired.encode("utf-8")).root_node.has_error
+
+
+def test_cli_writes_markdown_audit_report(tmp_path):
+    code = """#include <stdio.h>
+#include <string.h>
+
+void copy_tag(const char *input) {
+    char buf[32];
+    strncpy(buf, input, sizeof(buf));
+}
+
+void cleanup_buf(char *p) {
+    free(p);
+    free(p);
+}
+"""
+    src_file = tmp_path / "audit_target.c"
+    src_file.write_text(code, encoding="utf-8")
+    diff_file = tmp_path / "audit_target.diff"
+    report_file = tmp_path / "audit_report.md"
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "-f", str(src_file),
+            "-o", str(diff_file),
+            "--report-md", str(report_file),
+            "--skip-dynamic",
+        ],
+        input="n\n",
+    )
+
+    assert res.exit_code == 0
+    assert "Markdown Audit Report Exported To:" in res.output
+    assert report_file.exists()
+
+    md_text = report_file.read_text(encoding="utf-8")
+    assert "# CodeProof Security & Modernization Audit Report" in md_text
+    assert "## Executive Summary" in md_text
+    assert "## Per-Sink Findings & Verification Breakdown" in md_text
+    assert "CWE-170" in md_text
+    assert "CWE-415" in md_text
+    assert "copy_tag" in md_text
+    assert "cleanup_buf" in md_text
+    assert "Z3 SMT" in md_text
+    assert "VERIFIED" in md_text
+    assert src_file.read_text(encoding="utf-8") == code

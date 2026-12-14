@@ -7,7 +7,9 @@ from verifier.taint_tracer import (
     _extract_cwe190_info,
     _is_cwe190_guard_condition,
     _is_c_string_literal,
+    _is_explicit_null_termination_stmt,
     _resolve_size_token,
+    _resolve_strncpy_copy_len,
     _split_c_args,
     resolve_buffer_capacity_for_target,
     scan_vulnerabilities,
@@ -771,6 +773,246 @@ def _verify_cwe134_format_literal(check_code: str, sink_name: Optional[str]) -> 
     }
 
 
+def _verify_cwe170_with_z3(
+    check_code: str,
+    code: str,
+    target_lines: Optional[Tuple[int, int]],
+    buffer_size: Optional[int],
+    macros: Dict[str, int],
+) -> Dict[str, Any]:
+    """Proves in Z3 that strncpy copy_len <= cap - 1 and dst is explicitly null-terminated."""
+    m_call = re.search(r'\bstrncpy\s*\(', check_code)
+    if not m_call:
+        return {
+            "success": False,
+            "logs": "Z3 SMT CWE-170 Check FAILED: No strncpy() call found.",
+            "counterexample": "Missing strncpy() call.",
+        }
+    open_idx = m_call.end() - 1
+    depth = 0
+    close_idx = -1
+    for i in range(open_idx, len(check_code)):
+        if check_code[i] == "(":
+            depth += 1
+        elif check_code[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close_idx = i
+                break
+    if close_idx <= open_idx:
+        return {
+            "success": False,
+            "logs": "Z3 SMT CWE-170 Check FAILED: Malformed strncpy() call.",
+            "counterexample": "Malformed strncpy().",
+        }
+    args = _split_c_args(check_code[open_idx + 1:close_idx])
+    if len(args) < 3:
+        return {
+            "success": False,
+            "logs": "Z3 SMT CWE-170 Check FAILED: Insufficient arguments to strncpy().",
+            "counterexample": "Insufficient arguments.",
+        }
+
+    dst_expr = args[0].strip()
+    n_expr = args[2].strip()
+    eff_buf_size = buffer_size
+    if eff_buf_size is None:
+        eff_buf_size = resolve_buffer_capacity_for_target(code, target_lines=target_lines)
+    if eff_buf_size is None or eff_buf_size <= 0:
+        return {
+            "success": False,
+            "logs": "Z3 SMT CWE-170 Check FAILED: Target buffer capacity could not be determined.",
+            "counterexample": "Unknown buffer capacity.",
+        }
+
+    copy_len = _resolve_strncpy_copy_len(n_expr, dst_expr, eff_buf_size, macros)
+    if copy_len is None:
+        return {
+            "success": False,
+            "logs": f"Z3 SMT CWE-170 Check FAILED: Could not resolve strncpy length '{n_expr}'.",
+            "counterexample": f"Unresolved copy_len: {n_expr}",
+        }
+
+    after_text = check_code[close_idx + 1:]
+    stmt_candidates = [s.strip() for s in after_text.lstrip(" \t\r\n;").split(";") if s.strip()]
+    is_null_terminated = any(
+        _is_explicit_null_termination_stmt(stmt + ";", dst_expr, eff_buf_size, copy_len, macros)
+        for stmt in stmt_candidates[:2]
+    )
+
+    if HAS_Z3:
+        try:
+            copy_len_z3 = z3.Int("copy_len")
+            null_terminated = z3.Bool("null_terminated")
+            cwe170_violation = z3.Bool("cwe170_violation")
+            s = z3.Solver()
+            s.set("timeout", 3000)
+            s.add(copy_len_z3 == copy_len)
+            s.add(null_terminated == is_null_terminated)
+            s.add(z3.Implies(
+                z3.And(copy_len_z3 >= 0, copy_len_z3 <= eff_buf_size - 1, null_terminated),
+                z3.Not(cwe170_violation),
+            ))
+            s.add(cwe170_violation)
+            if s.check() == z3.unsat:
+                return {
+                    "success": True,
+                    "logs": (
+                        f"Z3 SMT Invariant Proof SUCCESS: Proved copy_len ({copy_len}) <= {eff_buf_size - 1} "
+                        f"and null_terminated == True (CWE-170)."
+                    ),
+                    "counterexample": None,
+                }
+            return {
+                "success": False,
+                "logs": (
+                    f"Z3 SMT CWE-170 Proof FAILED: copy_len={copy_len}, max_allowed={eff_buf_size - 1}, "
+                    f"null_terminated={is_null_terminated}."
+                ),
+                "counterexample": f"copy_len={copy_len}, null_terminated={is_null_terminated}",
+            }
+        except Exception as e:
+            logger.error(f"Z3 CWE-170 check failed: {e}")
+
+    if 0 <= copy_len <= eff_buf_size - 1 and is_null_terminated:
+        return {
+            "success": True,
+            "logs": f"[Simulated Z3] CWE-170 Proved: copy_len={copy_len} <= {eff_buf_size - 1} and null_terminated == True.",
+            "counterexample": None,
+        }
+    return {
+        "success": False,
+        "logs": f"[Simulated Z3] CWE-170 Failed: copy_len={copy_len}, null_terminated={is_null_terminated}.",
+        "counterexample": f"copy_len={copy_len}, null_terminated={is_null_terminated}",
+    }
+
+
+def _verify_cwe415_with_z3(
+    check_code: str,
+    code: str,
+    target_lines: Optional[Tuple[int, int]],
+    file_path: str,
+) -> Dict[str, Any]:
+    """Proves in Z3 that duplicate free() is guarded non-NULL and nullified afterward."""
+    remaining_cwe415 = scan_vulnerabilities(code, file_path=file_path, cwe_filter="CWE-415", target_lines=target_lines)
+    if target_lines is not None:
+        remaining_cwe415 = [f for f in remaining_cwe415 if target_lines[0] <= f["line"] <= target_lines[1]]
+
+    is_guarded_non_null = (not remaining_cwe415) and bool(re.search(
+        r'if\s*\(\s*(?:[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?\s*!=\s*(?:NULL|0)|'
+        r'(?:NULL|0)\s*!=\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?|'
+        r'[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)\s*\)\s*\{[^}]*\bfree\s*\(',
+        check_code,
+        re.DOTALL,
+    ))
+    is_nullified_after_free = bool(re.search(
+        r'\bfree\s*\(\s*([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)\s*\)\s*;[^}]*\b\1\s*=\s*(?:NULL|0)\s*;',
+        check_code,
+        re.DOTALL,
+    ))
+
+    if HAS_Z3:
+        try:
+            guarded_non_null = z3.Bool("guarded_non_null")
+            nullified_after_free = z3.Bool("nullified_after_free")
+            double_free_risk = z3.Bool("double_free_risk")
+            s = z3.Solver()
+            s.set("timeout", 3000)
+            s.add(guarded_non_null == is_guarded_non_null)
+            s.add(nullified_after_free == is_nullified_after_free)
+            s.add(z3.Implies(z3.And(guarded_non_null, nullified_after_free), z3.Not(double_free_risk)))
+            s.add(double_free_risk)
+            if s.check() == z3.unsat:
+                return {
+                    "success": True,
+                    "logs": "Z3 SMT Invariant Proof SUCCESS: Proved guarded_non_null == True and nullified_after_free == True (CWE-415).",
+                    "counterexample": None,
+                }
+            return {
+                "success": False,
+                "logs": f"Z3 SMT CWE-415 Proof FAILED: guarded_non_null={is_guarded_non_null}, nullified_after_free={is_nullified_after_free}.",
+                "counterexample": f"guarded_non_null={is_guarded_non_null}, nullified_after_free={is_nullified_after_free}",
+            }
+        except Exception as e:
+            logger.error(f"Z3 CWE-415 check failed: {e}")
+
+    if is_guarded_non_null and is_nullified_after_free:
+        return {
+            "success": True,
+            "logs": "[Simulated Z3] CWE-415 Proved: guarded_non_null == True and nullified_after_free == True.",
+            "counterexample": None,
+        }
+    return {
+        "success": False,
+        "logs": f"[Simulated Z3] CWE-415 Failed: guarded_non_null={is_guarded_non_null}, nullified_after_free={is_nullified_after_free}.",
+        "counterexample": "Unguarded or non-nullified free().",
+    }
+
+
+def _verify_cwe401_with_z3(
+    check_code: str,
+    code: str,
+    target_lines: Optional[Tuple[int, int]],
+    file_path: str,
+) -> Dict[str, Any]:
+    """Proves in Z3 that realloc() uses a temporary pointer and preserves the original pointer on NULL."""
+    remaining_cwe401 = scan_vulnerabilities(code, file_path=file_path, cwe_filter="CWE-401", target_lines=target_lines)
+    if target_lines is not None:
+        remaining_cwe401 = [f for f in remaining_cwe401 if target_lines[0] <= f["line"] <= target_lines[1]]
+
+    is_preserved = False
+    m_tmp = re.search(
+        r'\b([A-Za-z_]\w*)\s*=\s*(?:\([^)]*\)\s*)?realloc\s*\(\s*([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)\s*,',
+        check_code,
+    )
+    if m_tmp and not remaining_cwe401:
+        tmp_var = m_tmp.group(1)
+        orig_ptr = re.sub(r'\s+', '', m_tmp.group(2))
+        if tmp_var != orig_ptr:
+            has_null_check = bool(re.search(
+                rf'\bif\s*\([^)]*(?:\b{re.escape(tmp_var)}\b\s*(?:==|!=)\s*(?:NULL|0)|'
+                rf'(?:NULL|0)\s*(?:==|!=)\s*\b{re.escape(tmp_var)}\b|'
+                rf'!\s*\b{re.escape(tmp_var)}\b|\b{re.escape(tmp_var)}\b)',
+                check_code,
+            ))
+            is_preserved = has_null_check
+
+    if HAS_Z3:
+        try:
+            original_ptr_preserved_on_null = z3.Bool("original_ptr_preserved_on_null")
+            leak_on_null = z3.Bool("leak_on_null")
+            s = z3.Solver()
+            s.set("timeout", 3000)
+            s.add(original_ptr_preserved_on_null == is_preserved)
+            s.add(z3.Implies(original_ptr_preserved_on_null, z3.Not(leak_on_null)))
+            s.add(leak_on_null)
+            if s.check() == z3.unsat:
+                return {
+                    "success": True,
+                    "logs": "Z3 SMT Invariant Proof SUCCESS: Proved original_ptr_preserved_on_null == True (CWE-401).",
+                    "counterexample": None,
+                }
+            return {
+                "success": False,
+                "logs": f"Z3 SMT CWE-401 Proof FAILED: original_ptr_preserved_on_null={is_preserved}.",
+                "counterexample": "realloc() return overwrites original pointer without NULL check.",
+            }
+        except Exception as e:
+            logger.error(f"Z3 CWE-401 check failed: {e}")
+
+    if is_preserved:
+        return {
+            "success": True,
+            "logs": "[Simulated Z3] CWE-401 Proved: original_ptr_preserved_on_null == True.",
+            "counterexample": None,
+        }
+    return {
+        "success": False,
+        "logs": "[Simulated Z3] CWE-401 Failed: original_ptr_preserved_on_null == False.",
+        "counterexample": "Unprotected self-assigning realloc().",
+    }
+
+
 def verify_smt_prover(
     file_path: str,
     code: str,
@@ -792,6 +1034,28 @@ def verify_smt_prover(
     else:
         check_code = code
 
+    # CWE-170 strncpy missing null-terminator check
+    if sink_name == "strncpy" or (
+        sink_name is None
+        and re.search(r'\bstrncpy\s*\(', check_code)
+        and not re.search(
+            r'\b(?:strcpy|strcat|strncat|sprintf|vsprintf|gets|memcpy|memmove|wcscpy|wcscat|scanf|sscanf|fscanf|snprintf|vsnprintf|fgets|malloc|calloc|realloc)\s*\(',
+            check_code,
+        )
+    ):
+        return _verify_cwe170_with_z3(check_code, code, target_lines, buffer_size, macros)
+
+    # CWE-401 realloc() self-assignment memory leak check
+    if sink_name == "realloc" or (
+        sink_name is None
+        and re.search(r'\brealloc\s*\(', check_code)
+        and not re.search(
+            r'\b(?:strcpy|strcat|strncat|sprintf|vsprintf|gets|memcpy|memmove|wcscpy|wcscat|scanf|sscanf|fscanf|snprintf|vsnprintf|fgets|malloc|calloc)\s*\(',
+            check_code,
+        )
+    ):
+        return _verify_cwe401_with_z3(check_code, code, target_lines, file_path)
+
     # CWE-190 integer overflow symbolic check for malloc/calloc
     if sink_name in ("malloc", "calloc"):
         return _verify_cwe190_with_z3(check_code, code, target_lines, macros)
@@ -801,6 +1065,18 @@ def verify_smt_prover(
     ):
         if _find_cwe190_alloc_call(check_code, macros) is not None:
             return _verify_cwe190_with_z3(check_code, code, target_lines, macros)
+
+    # CWE-415 Double-Free null-guard and reset verification
+    if sink_name in ("free", "double_free") or (
+        sink_name is None
+        and re.search(r'\bfree\s*\(', check_code)
+        and not re.search(
+            r'\b(?:strcpy|strcat|strncat|sprintf|vsprintf|gets|memcpy|memmove|wcscpy|wcscat|scanf|sscanf|fscanf|snprintf|vsnprintf|fgets|realloc)\s*\(',
+            check_code,
+        )
+        and not scan_vulnerabilities(code, file_path=file_path, cwe_filter="CWE-416", target_lines=target_lines)
+    ):
+        return _verify_cwe415_with_z3(check_code, code, target_lines, file_path)
 
     # CWE-416 Use-After-Free null-pointer safety invariant proof
     if sink_name == "use_after_free" or re.search(r'if\s*\(\s*[A-Za-z_]\w*\s*!=\s*NULL\s*\)|[A-Za-z_]\w*\s*=\s*NULL\s*;', check_code):
@@ -894,7 +1170,7 @@ def verify_smt_prover(
 
     # 2c. Parse safe bounded calls: snprintf(dst, N, ...), vsnprintf(dst, N, ...), fgets(dst, N, ...)
     bounded_call = re.search(
-        r'\b(snprintf|vsnprintf|fgets)\s*\(\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?\s*,\s*([A-Za-z_0-9]+|sizeof\s*\([^)]+\)(?:\s*-\s*\d+)?)\s*,',
+        r'\b(snprintf|vsnprintf|fgets)\s*\(\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?(?:\s*\[[^\[\]]+\])?\s*,\s*([A-Za-z_0-9]+|sizeof\s*\([^)]+\)(?:\s*-\s*\d+)?)\s*,',
         check_code,
     )
     if bounded_call:

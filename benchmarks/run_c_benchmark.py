@@ -43,10 +43,11 @@ class BenchmarkCase:
     expect_repair: bool
     code: str
     expected_substrings: Tuple[str, ...] = ()
+    allow_skipped: bool = False
 
 
 def build_benchmark_cases() -> List[BenchmarkCase]:
-    """Builds the 28-case C89-C23 and SEI CERT C accuracy benchmark suite (20 vuln/legacy + 8 safe)."""
+    """Builds the 38-case C89-C23, SEI CERT C, and v1.0.0 accuracy benchmark suite (26 vuln/legacy + 12 safe)."""
     return [
         # --- 20 Vulnerable / Legacy Cases ---
         BenchmarkCase(
@@ -238,6 +239,74 @@ def build_benchmark_cases() -> List[BenchmarkCase]:
             expect_repair=False,
             code="int square(int x) {\n    return x * x;\n}\n",
         ),
+        # --- v1.0.0 Additions: Interprocedural, 2D Arrays, CWE-170, CWE-415, CWE-401 (6 vuln + 4 safe) ---
+        BenchmarkCase(
+            case_id="interproc_single_caller",
+            category="INTERPROC-CWE-120",
+            expect_repair=True,
+            code="#include <stdio.h>\n#include <string.h>\nvoid copy_user(char *dst, const char *raw) {\n    strcpy(dst, raw);\n}\nint main(int argc, char **argv) {\n    char buf[48];\n    const char *raw = argc > 1 ? argv[1] : \"ok\";\n    copy_user(buf, raw);\n    return 0;\n}\n",
+            expected_substrings=("if (strlen(raw) < 48)", "strcpy(dst, raw);"),
+        ),
+        BenchmarkCase(
+            case_id="interproc_multi_caller_min",
+            category="INTERPROC-CWE-120",
+            expect_repair=True,
+            code='#include <stdio.h>\nvoid format_entry(char *out, const char *val) {\n    sprintf(out, "%s", val);\n}\nvoid caller_a(const char *val) {\n    char a[64];\n    format_entry(a, val);\n}\nvoid caller_b(const char *val) {\n    char b[32];\n    format_entry(b, val);\n}\n',
+            expected_substrings=('snprintf(out, 32, "%s", val);',),
+        ),
+        BenchmarkCase(
+            case_id="safe_interproc_mixed_skipped",
+            category="SAFE-INTERPROC",
+            expect_repair=False,
+            allow_skipped=True,
+            code="#include <string.h>\nvoid copy_mixed(char *dst, const char *src) {\n    strcpy(dst, src);\n}\nvoid caller_bounded(const char *src) {\n    char a[64];\n    copy_mixed(a, src);\n}\nvoid caller_unbounded(char *heap_ptr, const char *src) {\n    copy_mixed(heap_ptr, src);\n}\n",
+        ),
+        BenchmarkCase(
+            case_id="cwe120_2d_array_row",
+            category="CWE-120-2D",
+            expect_repair=True,
+            code="#include <stdio.h>\n#include <string.h>\nvoid f(int idx, const char *input) {\n    char grid[8][40];\n    strcpy(grid[idx], input);\n}\n",
+            expected_substrings=("if (strlen(input) < 40)", "strcpy(grid[idx], input);"),
+        ),
+        BenchmarkCase(
+            case_id="cwe170_strncpy_unterminated",
+            category="CWE-170",
+            expect_repair=True,
+            code="#include <string.h>\nvoid f(const char *input) {\n    char buf[32];\n    strncpy(buf, input, sizeof(buf));\n}\n",
+            expected_substrings=("strncpy(buf, input, 31);", "buf[31] = '\\0';"),
+        ),
+        BenchmarkCase(
+            case_id="safe_cwe170_strncpy_terminated",
+            category="SAFE-CWE-170",
+            expect_repair=False,
+            code="#include <string.h>\nvoid f(const char *input) {\n    char buf[32];\n    strncpy(buf, input, sizeof(buf) - 1);\n    buf[sizeof(buf) - 1] = '\\0';\n}\n",
+        ),
+        BenchmarkCase(
+            case_id="cwe415_double_free",
+            category="CWE-415",
+            expect_repair=True,
+            code="#include <stdlib.h>\nvoid f(char *p) {\n    free(p);\n    free(p);\n}\n",
+            expected_substrings=("if (p != NULL)", "p = NULL;"),
+        ),
+        BenchmarkCase(
+            case_id="safe_cwe415_free_null_cleared",
+            category="SAFE-CWE-415",
+            expect_repair=False,
+            code="#include <stdlib.h>\nvoid f(char *p) {\n    free(p);\n    p = NULL;\n}\n",
+        ),
+        BenchmarkCase(
+            case_id="cwe401_realloc_self_assign",
+            category="CWE-401",
+            expect_repair=True,
+            code="#include <stdlib.h>\nvoid f(char *buf, size_t new_sz) {\n    buf = realloc(buf, new_sz);\n}\n",
+            expected_substrings=("tmp_realloc_", "== NULL)", "free(buf);"),
+        ),
+        BenchmarkCase(
+            case_id="safe_cwe401_realloc_temp",
+            category="SAFE-CWE-401",
+            expect_repair=False,
+            code="#include <stdlib.h>\nvoid f(char *buf, size_t new_sz) {\n    void *tmp = realloc(buf, new_sz);\n    if (tmp != NULL) {\n        buf = tmp;\n    }\n}\n",
+        ),
     ]
 
 
@@ -289,12 +358,20 @@ def run_accuracy_benchmark() -> Dict[str, Any]:
                     fn += 1
                     verdict = "FN"
             else:
-                passed = (
-                    res.get("total_detected", 0) == 0
-                    and res.get("verified_count", 0) == 0
-                    and patched == case.code
-                    and not has_syntax_err
-                )
+                if case.allow_skipped:
+                    passed = (
+                        res.get("verified_count", 0) == 0
+                        and res.get("skipped_count", 0) == res.get("total_detected", 0)
+                        and patched == case.code
+                        and not has_syntax_err
+                    )
+                else:
+                    passed = (
+                        res.get("total_detected", 0) == 0
+                        and res.get("verified_count", 0) == 0
+                        and patched == case.code
+                        and not has_syntax_err
+                    )
                 if passed:
                     tn += 1
                     verdict = "TN"
@@ -332,8 +409,8 @@ def run_accuracy_benchmark() -> Dict[str, Any]:
     }
 
 
-def generate_legacy_stress_c_file(num_modules: int = 100) -> Tuple[str, int]:
-    """Generates a ~5,200-line legacy C file mixing vulnerable, legacy, and safe functions."""
+def generate_legacy_stress_c_file(num_modules: int = 105) -> Tuple[str, int]:
+    """Generates a 5,200+ line legacy C file mixing vulnerable, legacy, v1.0.0, and safe functions."""
     parts: List[str] = [
         "#include <stdio.h>\n",
         "#include <stdlib.h>\n",
@@ -349,7 +426,7 @@ def generate_legacy_stress_c_file(num_modules: int = 100) -> Tuple[str, int]:
     expected_safe_funcs = 0
 
     for i in range(num_modules):
-        kind = i % 10
+        kind = i % 15
         pad_lines = "".join(f"    int pad_{i}_{j} = {j};\n" for j in range(46))
 
         if kind == 0:
@@ -435,16 +512,61 @@ def generate_legacy_stress_c_file(num_modules: int = 100) -> Tuple[str, int]:
                 f"    return a + b;\n"
                 f"}}\n\n"
             )
-        else:
+        elif kind == 9:
             expected_safe_funcs += 1
             parts.append(
                 f"void safe_control_{i}(const char *src, size_t n) {{\n"
                 f"    char safe_buf[32];\n"
+                f"    char safe_term[16];\n"
                 f"{pad_lines}"
                 f'    snprintf(safe_buf, sizeof(safe_buf), "%s", src);\n'
                 f"    if (n <= sizeof(safe_buf)) {{\n"
                 f"        memcpy(safe_buf, src, n);\n"
                 f"    }}\n"
+                f"    strncpy(safe_term, src, sizeof(safe_term) - 1);\n"
+                f"    safe_term[sizeof(safe_term) - 1] = '\\0';\n"
+                f"}}\n\n"
+            )
+        elif kind == 10:
+            parts.append(
+                f"void legacy_interproc_helper_{i}(char *dst, const char *src) {{\n"
+                f"{pad_lines}"
+                f"    strcpy(dst, src);\n"
+                f"}}\n\n"
+                f"void legacy_interproc_caller_{i}(const char *src) {{\n"
+                f"    char local_{i}[48];\n"
+                f"    legacy_interproc_helper_{i}(local_{i}, src);\n"
+                f"}}\n\n"
+            )
+        elif kind == 11:
+            parts.append(
+                f"void legacy_2d_{i}(int idx, const char *src) {{\n"
+                f"    char grid_{i}[8][40];\n"
+                f"{pad_lines}"
+                f"    strcpy(grid_{i}[idx], src);\n"
+                f"}}\n\n"
+            )
+        elif kind == 12:
+            parts.append(
+                f"void legacy_strncpy_{i}(const char *src) {{\n"
+                f"    char tag_{i}[32];\n"
+                f"{pad_lines}"
+                f"    strncpy(tag_{i}, src, sizeof(tag_{i}));\n"
+                f"}}\n\n"
+            )
+        elif kind == 13:
+            parts.append(
+                f"void legacy_dfree_{i}(char *p) {{\n"
+                f"{pad_lines}"
+                f"    free(p);\n"
+                f"    free(p);\n"
+                f"}}\n\n"
+            )
+        else:
+            parts.append(
+                f"void legacy_realloc_{i}(char *p, size_t sz) {{\n"
+                f"{pad_lines}"
+                f"    p = realloc(p, sz);\n"
                 f"}}\n\n"
             )
 
@@ -459,8 +581,9 @@ def generate_legacy_stress_c_file(num_modules: int = 100) -> Tuple[str, int]:
 
 
 def run_stress_test() -> Dict[str, Any]:
-    """Executes Suite 2 (~5,200-line legacy C stress test) and returns timing & validation stats."""
-    stress_code, expected_safe_funcs = generate_legacy_stress_c_file(num_modules=100)
+    """Executes Suite 2 (5,200+ line legacy C stress test) and returns timing & validation stats."""
+    num_modules = 105
+    stress_code, expected_safe_funcs = generate_legacy_stress_c_file(num_modules=num_modules)
     total_lines = len(stress_code.splitlines())
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -482,8 +605,11 @@ def run_stress_test() -> Dict[str, Any]:
     has_syntax_err = _tree_has_syntax_errors(patched)
     remaining = scan_vulnerabilities(patched, file_path="legacy_2006_stress.c")
     safe_untouched = all(
-        f"void safe_control_{i}(const char *src, size_t n)" in patched
-        for i in range(9, 100, 10)
+        (
+            f"void safe_control_{i}(const char *src, size_t n)" in patched
+            and f"strncpy(safe_term, src, sizeof(safe_term) - 1);" in patched
+        )
+        for i in range(9, num_modules, 15)
     )
     throughput = total_lines / elapsed_sec if elapsed_sec > 0 else 0.0
 
@@ -504,7 +630,7 @@ def run_stress_test() -> Dict[str, Any]:
 def _print_reports(acc: Dict[str, Any], stress: Dict[str, Any]) -> None:
     console = Console()
 
-    acc_table = Table(title="Suite 1: 28-Case C89-C23 & SEI CERT C Accuracy Benchmark", border_style="cyan")
+    acc_table = Table(title="Suite 1: 38-Case C89-C23 & SEI CERT C Accuracy Benchmark", border_style="cyan")
     acc_table.add_column("Metric", style="cyan")
     acc_table.add_column("Value", style="bold green", justify="right")
     acc_table.add_row("Total Cases", str(acc["total"]))
