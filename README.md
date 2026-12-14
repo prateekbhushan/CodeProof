@@ -1,5 +1,7 @@
 # CodeProof
 
+![CodeProof CI](https://github.com/prateekbhushan/codeproof/actions/workflows/ci.yml/badge.svg)
+
 CodeProof is an AST-guided neuro-symbolic Automated Program Repair (APR) and vulnerability remediation CLI framework. It combines `tree-sitter` AST parsing, `networkx` Program Dependence Graph (PDG) backward slicing, constrained patch synthesis, and multi-tier verification (Clang ASan/UBSan, Semgrep/AST taint reachability, and Z3 SMT boundary proofs).
 
 ## 4-Stage Pipeline
