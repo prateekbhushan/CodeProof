@@ -1,6 +1,6 @@
 import re
 import logging
-from typing import Dict, Any, Optional, Tuple
+from typing import Dict, Any, Optional, Sequence, Tuple
 
 from verifier.taint_tracer import (
     _extract_macros,
@@ -8,6 +8,7 @@ from verifier.taint_tracer import (
     _is_cwe190_guard_condition,
     _is_c_string_literal,
     _is_explicit_null_termination_stmt,
+    _load_code_and_header_context,
     _resolve_size_token,
     _resolve_strncpy_copy_len,
     _split_c_args,
@@ -1019,6 +1020,7 @@ def verify_smt_prover(
     target_lines: Optional[Tuple[int, int]] = None,
     buffer_size: Optional[int] = None,
     sink_name: Optional[str] = None,
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     Translates boundary invariant assertions into Microsoft z3-solver expressions
@@ -1026,7 +1028,7 @@ def verify_smt_prover(
     """
     logger.info("Starting Z3 SMT-LIB v2 symbolic invariant theorem proving...")
 
-    macros = _extract_macros(code)
+    macros, _, _ = _load_code_and_header_context(code, file_path=file_path, include_dirs=include_dirs)
     lines = code.splitlines()
     if target_lines is not None:
         start_l, end_l = target_lines
@@ -1125,7 +1127,12 @@ def verify_smt_prover(
     # Resolve target buffer capacity scoped to target_lines / enclosing function
     eff_buf_size = buffer_size
     if eff_buf_size is None:
-        eff_buf_size = resolve_buffer_capacity_for_target(code, target_lines=target_lines)
+        eff_buf_size = resolve_buffer_capacity_for_target(
+            code,
+            target_lines=target_lines,
+            file_path=file_path,
+            include_dirs=include_dirs,
+        )
     if eff_buf_size is None:
         if target_lines is None:
             eff_buf_size = 10

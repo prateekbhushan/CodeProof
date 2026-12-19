@@ -36,6 +36,13 @@ jobs:
       - name: Run C benchmark suite
         run: python benchmarks/run_c_benchmark.py
 
+      - name: Run live Clang compile-check and batch --dir smoke test
+        run: |
+          mkdir -p /tmp/codeproof_ci/fixtures /tmp/codeproof_ci/dir_out
+          cp tests/fixtures/sample_vuln.c tests/fixtures/real_overflow.c /tmp/codeproof_ci/fixtures/
+          codeproof -f tests/fixtures/sample_vuln.c -o /tmp/codeproof_ci/sample.diff --repaired-out /tmp/codeproof_ci/repaired_sample.c --json /tmp/codeproof_ci/sample.json --compile-check --skip-dynamic </dev/null
+          codeproof --dir /tmp/codeproof_ci/fixtures --out-dir /tmp/codeproof_ci/dir_out --json /tmp/codeproof_ci/dir.json --compile-check --skip-dynamic
+
       - name: Run live Clang ASan/UBSan check
         run: |
           codeproof -f tests/fixtures/sample_vuln.c --repaired-out /tmp/repaired_sample.c -y

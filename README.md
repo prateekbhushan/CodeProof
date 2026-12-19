@@ -42,11 +42,25 @@ codeproof -f path/to/target.c --save-fixed --skip-dynamic
 # Non-interactive mode (auto-approve overwriting the target file) and export Markdown audit report
 codeproof -f path/to/target.c --save-fixed --skip-dynamic --report-md audit.md -y
 
+# Resolve local quoted #include "..." headers via repeatable -I / --include-dir, verify with real compiler gate, and export JSON
+codeproof -f path/to/target.c -I path/to/include --compile-check --json audit.json --skip-dynamic
+
+# Batch non-destructive directory scan (skips .git, build, dist, .venv, __pycache__)
+codeproof --dir path/to/repo --out-dir path/to/repaired_repo -I path/to/include --compile-check --json batch.json --report-md batch.md --skip-dynamic
+
 # Single-sink mode at a specific 1-indexed line
 codeproof -f path/to/target.c -s 8 -c CWE-120 -o patch.diff
 
 # Run experimental Python adapter explicitly or by .py extension
 codeproof -f path/to/app.py --lang python --save-fixed --skip-dynamic
+```
+
+### External Real-World C Validation
+
+Run non-destructive batch scanning with the real compiler gate (`clang`/`gcc -fsyntax-only -Wall -Wextra`) against any external open-source C codebase or downloaded NIST SARD Juliet C/C++ subset:
+
+```bash
+python benchmarks/run_external_c_check.py --dir path/to/external_c -I path/to/include --out-dir path/to/out --json external_report.json
 ```
 
 ## Supported Vulnerability Classes

@@ -1,8 +1,13 @@
 import os
 import re
+import json
 import logging
 import difflib
-from typing import Dict, Any, Optional, List, Tuple
+import tempfile
+from typing import Dict, Any, Optional, List, Sequence, Set, Tuple
+
+CODEPROOF_SCHEMA_VERSION = "1.1.0"
+IGNORED_SCAN_DIRS: Set[str] = {".git", "build", "dist", ".venv", "__pycache__"}
 
 from slicer.pdg_slicer import pdg_backward_slice
 from generator.prompt_builder import build_patch_prompt
@@ -11,7 +16,7 @@ from generator.constrained_gen import (
     _extract_sink_call_span_at_line,
     _synthesize_legacy_c_modernization,
 )
-from verifier.c_sanitizer import verify_c_sanitizer
+from verifier.c_sanitizer import compare_compiler_syntax, verify_c_sanitizer
 from verifier.taint_tracer import verify_taint_tracer, scan_vulnerabilities
 from verifier.smt_prover import verify_smt_prover
 
@@ -203,6 +208,7 @@ def _repair_sink_in_code(
     function_name: Optional[str] = None,
     buffer_size: Optional[int] = None,
     scoped_verification: bool = False,
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     Runs the 4-stage neuro-symbolic APR pipeline on a single sink inside an in-memory code string.
@@ -210,8 +216,21 @@ def _repair_sink_in_code(
     # Check if the sink is already safe before modifying anything
     if scoped_verification:
         span = (sink_line, end_line or sink_line)
-        pre_taint = verify_taint_tracer(file_path, code, target_lines=span, use_semgrep=False)
-        pre_smt = verify_smt_prover(file_path, code, target_lines=span, buffer_size=buffer_size, sink_name=sink_name)
+        pre_taint = verify_taint_tracer(
+            file_path,
+            code,
+            target_lines=span,
+            use_semgrep=False,
+            include_dirs=include_dirs,
+        )
+        pre_smt = verify_smt_prover(
+            file_path,
+            code,
+            target_lines=span,
+            buffer_size=buffer_size,
+            sink_name=sink_name,
+            include_dirs=include_dirs,
+        )
         if pre_taint["success"] and pre_smt["success"]:
             logger.info(f"Sink at line {sink_line} ({sink_name}) is already safe. Skipping.")
             return {
@@ -268,6 +287,7 @@ def _repair_sink_in_code(
             cwe,
             code=code,
             sink_line=sink_line,
+            include_dirs=include_dirs,
         )
         logger.info(f"Patch candidate generated:\n{patch_candidate}")
 
@@ -289,6 +309,7 @@ def _repair_sink_in_code(
             buffer_size=buffer_size,
             sink_name=sink_name,
             function_name=function_name,
+            include_dirs=include_dirs,
         )
 
         logger.info("Running static verifier (AST Taint Reachability)...")
@@ -301,6 +322,7 @@ def _repair_sink_in_code(
                 and cwe.upper() not in ("CWE-190", "CWE-134", "CWE-170", "CWE-415", "CWE-416", "CWE-401", "C23-KR", "C23-MAIN")
                 and sink_name not in ("strncpy", "free", "double_free", "realloc", "use_after_free")
             ),
+            include_dirs=include_dirs,
         )
 
         logger.info("Running symbolic verifier (Microsoft Z3 SMT Theorem Prover)...")
@@ -310,6 +332,7 @@ def _repair_sink_in_code(
             target_lines=target_lines,
             buffer_size=buffer_size,
             sink_name=sink_name,
+            include_dirs=include_dirs,
         )
 
         last_verif = {
@@ -384,12 +407,180 @@ def _md_cell(value: Any) -> str:
     return text.replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
 
 
+def _write_dir_markdown_audit_report(
+    report_path: str,
+    target_dir: str,
+    results: Dict[str, Any],
+) -> str:
+    """Generates and writes a consolidated multi-file Markdown audit report for --dir runs."""
+    files = results.get("files") or []
+    sinks = results.get("sinks") or []
+    files_scanned = results.get("files_scanned", len(files))
+    files_repaired = results.get("files_repaired", sum(1 for f in files if f.get("verified_count", 0) > 0))
+    files_clean = results.get("files_clean", sum(1 for f in files if f.get("total_detected", 0) == 0))
+    total_detected = results.get("total_detected", sum(f.get("total_detected", 0) for f in files))
+    verified_count = results.get("verified_count", sum(f.get("verified_count", 0) for f in files))
+    skipped_count = results.get("skipped_count", sum(f.get("skipped_count", 0) for f in files))
+    remaining_findings = results.get("remaining_findings", sum(f.get("remaining_findings", 0) for f in files))
+    syntax_valid = bool(results.get("syntax_valid", all(f.get("syntax_valid", True) for f in files)))
+    target_abs = os.path.abspath(target_dir) if target_dir else "<unknown>"
+    out_dir_abs = os.path.abspath(results["out_dir"]) if results.get("out_dir") else "N/A"
+    syntax_label = "PASS" if syntax_valid else "FAIL"
+
+    compile_check_enabled = bool(results.get("compile_check_enabled")) or any(
+        f.get("compile_status") is not None for f in files
+    )
+    compile_passed = int(results.get("compile_passed_count", sum(1 for f in files if f.get("compile_status") == "COMPILE_PASSED")))
+    compile_failed = int(results.get("compile_failed_count", sum(1 for f in files if f.get("compile_status") == "COMPILE_FAILED")))
+    compile_unavail = int(results.get("compile_unavailable_count", sum(1 for f in files if f.get("compile_status") == "UNAVAILABLE")))
+
+    lines: List[str] = [
+        "# CodeProof Multi-File Security & Modernization Audit Report",
+        "",
+        "## Executive Summary",
+        "",
+        "| Metric | Value |",
+        "| :--- | :--- |",
+        f"| Schema Version | `{CODEPROOF_SCHEMA_VERSION}` |",
+        f"| Target Directory | `{_md_cell(target_abs)}` |",
+        f"| Output Directory | `{_md_cell(out_dir_abs)}` |",
+        "| Execution Mode | `dir` |",
+        f"| Files Scanned | {files_scanned} |",
+        f"| Files Repaired | {files_repaired} |",
+        f"| Files Clean | {files_clean} |",
+        f"| Total Sinks Detected | {total_detected} |",
+        f"| Repaired Count (VERIFIED) | {verified_count} |",
+        f"| Skipped Count (SKIPPED) | {skipped_count} |",
+        f"| Remaining Findings | {remaining_findings} |",
+        f"| Tree-sitter Syntax Validation | {syntax_label} |",
+    ]
+    if compile_check_enabled:
+        lines.append(
+            f"| Compiler Syntax Gate | PASSED: {compile_passed} \\| FAILED: {compile_failed} \\| UNAVAILABLE: {compile_unavail} |"
+        )
+    lines.extend(["", "## Per-File Summary", ""])
+
+    if files:
+        if compile_check_enabled:
+            lines.extend([
+                "| File | Detected | Repaired | Skipped | Remaining | Syntax Valid | Compile | Repaired Output |",
+                "| :--- | ---: | ---: | ---: | ---: | :--- | :--- | :--- |",
+            ])
+            for fitem in files:
+                out_lbl = f"`{_md_cell(fitem['fixed_output_path'])}`" if fitem.get("fixed_output_path") else "—"
+                syn_lbl = "PASS" if fitem.get("syntax_valid", True) else "FAIL"
+                cc_lbl = _md_cell(fitem.get("compile_status") or "N/A")
+                lines.append(
+                    f"| `{_md_cell(fitem.get('file', ''))}` "
+                    f"| {fitem.get('total_detected', 0)} "
+                    f"| {fitem.get('verified_count', 0)} "
+                    f"| {fitem.get('skipped_count', 0)} "
+                    f"| {fitem.get('remaining_findings', 0)} "
+                    f"| {syn_lbl} "
+                    f"| {cc_lbl} "
+                    f"| {out_lbl} |"
+                )
+        else:
+            lines.extend([
+                "| File | Detected | Repaired | Skipped | Remaining | Syntax Valid | Repaired Output |",
+                "| :--- | ---: | ---: | ---: | ---: | :--- | :--- |",
+            ])
+            for fitem in files:
+                out_lbl = f"`{_md_cell(fitem['fixed_output_path'])}`" if fitem.get("fixed_output_path") else "—"
+                syn_lbl = "PASS" if fitem.get("syntax_valid", True) else "FAIL"
+                lines.append(
+                    f"| `{_md_cell(fitem.get('file', ''))}` "
+                    f"| {fitem.get('total_detected', 0)} "
+                    f"| {fitem.get('verified_count', 0)} "
+                    f"| {fitem.get('skipped_count', 0)} "
+                    f"| {fitem.get('remaining_findings', 0)} "
+                    f"| {syn_lbl} "
+                    f"| {out_lbl} |"
+                )
+    else:
+        lines.append("No `.c` source files were found under the target directory.")
+
+    failed_compile_files = [f for f in files if f.get("compile_status") == "COMPILE_FAILED"]
+    if failed_compile_files:
+        lines.extend(["", "## Compiler Syntax Gate Diagnostics", ""])
+        for fitem in failed_compile_files:
+            lines.extend([
+                f"### `{fitem.get('file', '')}` — `COMPILE_FAILED`",
+                "",
+                f"- **Compiler:** `{fitem.get('compiler') or 'unknown'}`",
+                f"- **Errors:** {fitem.get('orig_errors', 0)} -> {fitem.get('patched_errors', 0)} (new: {fitem.get('new_errors', 0)})",
+                f"- **Warnings:** {fitem.get('orig_warnings', 0)} -> {fitem.get('patched_warnings', 0)} (new: {fitem.get('new_warnings', 0)})",
+                "",
+                "```text",
+                str(fitem.get("compile_diagnostics") or "No compiler diagnostics captured.").rstrip(),
+                "```",
+                "",
+            ])
+
+    lines.extend(["", "## Per-Sink Findings & Verification Breakdown", ""])
+    if sinks:
+        lines.extend([
+            "| File | CWE | Function | Sink | Original Line | Working Line | PDG Slice Lines | Status | Verification Summary | Z3 SMT Proof Invariant |",
+            "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |",
+        ])
+        for item in sinks:
+            lines.append(
+                f"| `{_md_cell(item.get('file', ''))}` "
+                f"| {_md_cell(item.get('cwe', 'N/A'))} "
+                f"| `{_md_cell(item.get('function', '<global>'))}` "
+                f"| `{_md_cell(item.get('sink') or item.get('sink_name', 'N/A'))}` "
+                f"| {item.get('original_line', '?')} "
+                f"| {item.get('working_line', '?')} "
+                f"| {item.get('slice_lines', 0)} "
+                f"| **{_md_cell(item.get('status', 'SKIPPED'))}** "
+                f"| {_md_cell(item.get('verifier_summary', 'N/A'))} "
+                f"| {_md_cell(item.get('smt_assertion', 'N/A'))} |"
+            )
+
+        lines.extend(["", "## Patch Previews & Skip Diagnostics", ""])
+        for idx, item in enumerate(sinks, 1):
+            file_lbl = item.get("file", "")
+            fn = item.get("function", "<global>")
+            cwe_id = item.get("cwe", "N/A")
+            orig_l = item.get("original_line", "?")
+            status = item.get("status", "SKIPPED")
+            sink_lbl = item.get("sink") or item.get("sink_name", "N/A")
+            smt_msg = item.get("smt_assertion") or "N/A"
+            preview = item.get("patch_preview") or item.get("error") or "No patch applied."
+
+            lines.extend([
+                f"### {idx}. `{file_lbl}` :: `{fn}()` — {cwe_id} (`{sink_lbl}`, Line {orig_l}) [{status}]",
+                "",
+                f"- **PDG Slice Lines:** {item.get('slice_lines', 0)}",
+                f"- **Verification:** {item.get('verifier_summary', 'N/A')}",
+                f"- **Z3 SMT Assertion:** {smt_msg}",
+                "",
+            ])
+            if status == "VERIFIED":
+                lines.extend(["```c", str(preview).rstrip(), "```", ""])
+            else:
+                lines.extend([f"- **Skip Reason:** {preview}", ""])
+    else:
+        lines.extend([
+            "No vulnerable sinks or legacy C patterns were detected across the scanned directory.",
+            "",
+        ])
+
+    report_content = "\n".join(lines)
+    _write_text_file(report_path, report_content)
+    logger.info(f"Multi-file Markdown audit report written to {report_path}")
+    return report_content
+
+
 def write_markdown_audit_report(
     report_path: str,
     target_file: str,
     results: Dict[str, Any],
 ) -> str:
     """Generates and writes a structured Markdown security and modernization audit report."""
+    if results.get("mode") == "dir":
+        return _write_dir_markdown_audit_report(report_path, target_file, results)
+
     sinks = results.get("sinks") or []
     total_detected = results.get("total_detected", len(sinks))
     verified_count = results.get("verified_count", sum(1 for s in sinks if s.get("status") == "VERIFIED"))
@@ -398,7 +589,13 @@ def write_markdown_audit_report(
     if remaining_findings is None:
         patched_code = results.get("patched_code") or ""
         if patched_code and not target_file.endswith(".py"):
-            remaining_findings = len(scan_vulnerabilities(patched_code, file_path=target_file))
+            remaining_findings = len(
+                scan_vulnerabilities(
+                    patched_code,
+                    file_path=target_file,
+                    include_dirs=results.get("include_dirs"),
+                )
+            )
         else:
             remaining_findings = skipped_count
     syntax_valid = results.get("syntax_valid")
@@ -410,6 +607,7 @@ def write_markdown_audit_report(
     syntax_label = "PASS" if syntax_valid else "FAIL"
     mode_label = str(results.get("mode", "multi"))
 
+    compile_status = results.get("compile_status")
     lines: List[str] = [
         "# CodeProof Security & Modernization Audit Report",
         "",
@@ -424,10 +622,16 @@ def write_markdown_audit_report(
         f"| Skipped Count (SKIPPED) | {skipped_count} |",
         f"| Remaining Findings | {remaining_findings} |",
         f"| Tree-sitter Syntax Validation | {syntax_label} |",
-        "",
-        "## Per-Sink Findings & Verification Breakdown",
-        "",
     ]
+    if compile_status is not None:
+        cc_name = results.get("compiler") or "N/A"
+        lines.extend([
+            f"| Compiler Syntax Gate | `{_md_cell(compile_status)}` |",
+            f"| Compiler | `{_md_cell(cc_name)}` |",
+            f"| Compiler Errors (orig -> patched, new) | {results.get('orig_errors', 0)} -> {results.get('patched_errors', 0)} (new: {results.get('new_errors', 0)}) |",
+            f"| Compiler Warnings (orig -> patched, new) | {results.get('orig_warnings', 0)} -> {results.get('patched_warnings', 0)} (new: {results.get('new_warnings', 0)}) |",
+        ])
+    lines.extend(["", "## Per-Sink Findings & Verification Breakdown", ""])
 
     if sinks:
         lines.extend([
@@ -475,6 +679,16 @@ def write_markdown_audit_report(
             "",
         ])
 
+    if compile_status is not None and (compile_status == "COMPILE_FAILED" or results.get("compile_diagnostics")):
+        lines.extend([
+            "## Compiler Syntax Gate Diagnostics",
+            "",
+            "```text",
+            str(results.get("compile_diagnostics") or "No compiler diagnostics captured.").rstrip(),
+            "```",
+            "",
+        ])
+
     diff_text = (results.get("diff") or "").strip()
     if diff_text:
         lines.extend([
@@ -490,6 +704,365 @@ def write_markdown_audit_report(
     _write_text_file(report_path, report_content)
     logger.info(f"Markdown audit report written to {report_path}")
     return report_content
+
+
+def _normalize_sink_telemetry(item: Dict[str, Any], default_file: str = "") -> Dict[str, Any]:
+    """Produces a clean IDE-diagnostic-ready per-sink telemetry record."""
+    return {
+        "file": str(item.get("file") or default_file),
+        "function": str(item.get("function", "<global>")),
+        "sink": str(item.get("sink") or item.get("sink_name", "")),
+        "cwe": str(item.get("cwe", "")),
+        "original_line": item.get("original_line"),
+        "working_line": item.get("working_line"),
+        "status": str(item.get("status", "SKIPPED")),
+        "slice_lines": int(item.get("slice_lines", 0) or 0),
+        "smt_assertion": str(item.get("smt_assertion") or ""),
+        "verifier_summary": str(item.get("verifier_summary") or ""),
+        "patch_preview": str(item.get("patch_preview") if item.get("patch_preview") is not None else (item.get("error") or "")),
+    }
+
+
+_COMPILE_CHECK_KEYS = (
+    "compile_status",
+    "compiler",
+    "orig_errors",
+    "orig_warnings",
+    "patched_errors",
+    "patched_warnings",
+    "new_errors",
+    "new_warnings",
+    "compile_diagnostics",
+)
+
+
+def _extract_compile_fields(src: Dict[str, Any]) -> Dict[str, Any]:
+    """Extracts optional compile-check fields when present in a result dict."""
+    if src.get("compile_status") is None and not src.get("compile_check"):
+        return {}
+    cc_data = src.get("compile_check") if isinstance(src.get("compile_check"), dict) else {}
+    return {k: (src[k] if k in src else cc_data.get(k)) for k in _COMPILE_CHECK_KEYS}
+
+
+def write_json_audit_report(
+    json_path: str,
+    target_path: str,
+    results: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Exports a machine-readable JSON audit report (schema v1.1.0) supporting both
+    single-file (-f) and batch directory (--dir) runs.
+    """
+    mode = str(results.get("mode", "multi"))
+    abs_target = os.path.abspath(target_path) if target_path else ""
+    include_dirs = [os.path.abspath(d) for d in (results.get("include_dirs") or []) if d]
+
+    compile_summary_extra: Dict[str, Any] = {}
+    if mode == "dir":
+        files_meta = []
+        for f in (results.get("files") or []):
+            entry = {
+                "file": f.get("file", ""),
+                "source_path": f.get("source_path", ""),
+                "fixed_output_path": f.get("fixed_output_path"),
+                "diff_output_path": f.get("diff_output_path"),
+                "success": bool(f.get("success")),
+                "total_detected": int(f.get("total_detected", 0)),
+                "verified_count": int(f.get("verified_count", 0)),
+                "skipped_count": int(f.get("skipped_count", 0)),
+                "remaining_findings": int(f.get("remaining_findings", 0)),
+                "syntax_valid": bool(f.get("syntax_valid", True)),
+            }
+            entry.update(_extract_compile_fields(f))
+            files_meta.append(entry)
+        default_file = ""
+        files_scanned = int(results.get("files_scanned", len(files_meta)))
+        files_repaired = int(results.get("files_repaired", sum(1 for f in files_meta if f["verified_count"] > 0)))
+        files_clean = int(results.get("files_clean", sum(1 for f in files_meta if f["total_detected"] == 0)))
+        total_detected = int(results.get("total_detected", sum(f["total_detected"] for f in files_meta)))
+        verified_count = int(results.get("verified_count", sum(f["verified_count"] for f in files_meta)))
+        skipped_count = int(results.get("skipped_count", sum(f["skipped_count"] for f in files_meta)))
+        remaining_findings = int(results.get("remaining_findings", sum(f["remaining_findings"] for f in files_meta)))
+        syntax_valid = bool(results.get("syntax_valid", all(f["syntax_valid"] for f in files_meta)))
+        directory_meta: Optional[str] = abs_target or (os.path.abspath(results["target_dir"]) if results.get("target_dir") else None)
+        out_dir_meta: Optional[str] = os.path.abspath(results["out_dir"]) if results.get("out_dir") else None
+        if results.get("compile_check_enabled") or any(f.get("compile_status") is not None for f in files_meta):
+            compile_summary_extra = {
+                "compile_passed_count": int(results.get("compile_passed_count", sum(1 for f in files_meta if f.get("compile_status") == "COMPILE_PASSED"))),
+                "compile_failed_count": int(results.get("compile_failed_count", sum(1 for f in files_meta if f.get("compile_status") == "COMPILE_FAILED"))),
+                "compile_unavailable_count": int(results.get("compile_unavailable_count", sum(1 for f in files_meta if f.get("compile_status") == "UNAVAILABLE"))),
+            }
+    else:
+        raw_sinks = results.get("sinks") or []
+        total_detected = int(results.get("total_detected", len(raw_sinks)))
+        verified_count = int(results.get("verified_count", sum(1 for s in raw_sinks if s.get("status") == "VERIFIED")))
+        skipped_count = int(results.get("skipped_count", sum(1 for s in raw_sinks if s.get("status") != "VERIFIED")))
+        remaining_findings = results.get("remaining_findings")
+        if remaining_findings is None:
+            patched_code = results.get("patched_code") or ""
+            if patched_code and not target_path.endswith(".py"):
+                remaining_findings = len(
+                    scan_vulnerabilities(
+                        patched_code,
+                        file_path=target_path,
+                        include_dirs=results.get("include_dirs"),
+                    )
+                )
+            else:
+                remaining_findings = skipped_count
+        remaining_findings = int(remaining_findings)
+        syntax_valid = results.get("syntax_valid")
+        if syntax_valid is None:
+            patched_code = results.get("patched_code") or ""
+            syntax_valid = (
+                _check_tree_sitter_syntax_valid(patched_code, file_path=target_path)
+                if patched_code
+                else bool(results.get("success"))
+            )
+        syntax_valid = bool(syntax_valid)
+        default_file = os.path.basename(target_path) if target_path else ""
+        files_scanned = 1
+        files_repaired = 1 if verified_count > 0 else 0
+        files_clean = 1 if total_detected == 0 else 0
+        single_compile_fields = _extract_compile_fields(results)
+        file_entry: Dict[str, Any] = {
+            "file": default_file,
+            "source_path": abs_target,
+            "fixed_output_path": os.path.abspath(results["fixed_output_path"]) if results.get("fixed_output_path") else None,
+            "diff_output_path": os.path.abspath(results["output_path"]) if results.get("output_path") else None,
+            "success": bool(results.get("success")),
+            "total_detected": total_detected,
+            "verified_count": verified_count,
+            "skipped_count": skipped_count,
+            "remaining_findings": remaining_findings,
+            "syntax_valid": syntax_valid,
+        }
+        file_entry.update(single_compile_fields)
+        files_meta = [file_entry]
+        directory_meta = os.path.dirname(abs_target) if abs_target else None
+        out_dir_meta = None
+        if single_compile_fields:
+            compile_summary_extra = {"compile_status": single_compile_fields.get("compile_status")}
+
+    telemetry_sinks = [
+        _normalize_sink_telemetry(item, default_file=default_file)
+        for item in (results.get("sinks") or [])
+    ]
+
+    summary_dict: Dict[str, Any] = {
+        "files_scanned": files_scanned,
+        "files_repaired": files_repaired,
+        "files_clean": files_clean,
+        "total_detected": total_detected,
+        "verified_count": verified_count,
+        "skipped_count": skipped_count,
+        "remaining_findings": remaining_findings,
+        "syntax_valid": syntax_valid,
+    }
+    summary_dict.update(compile_summary_extra)
+
+    payload: Dict[str, Any] = {
+        "schema_version": CODEPROOF_SCHEMA_VERSION,
+        "mode": mode,
+        "target": abs_target,
+        "directory": directory_meta,
+        "out_dir": out_dir_meta,
+        "include_dirs": include_dirs,
+        "success": bool(results.get("success")),
+        "skip_dynamic": bool(results.get("skip_dynamic", False)),
+        "summary": summary_dict,
+        "files": files_meta,
+        "sinks": telemetry_sinks,
+    }
+    if mode != "dir":
+        payload.update(_extract_compile_fields(results))
+
+    _write_text_file(json_path, json.dumps(payload, indent=2) + "\n")
+    logger.info(f"JSON audit report written to {json_path}")
+    return payload
+
+
+def discover_c_files(
+    dir_path: str,
+    ignored_dirs: Optional[Set[str]] = None,
+) -> List[str]:
+    """Recursively collects `.c` files under `dir_path`, skipping VCS/build directories."""
+    skip = ignored_dirs if ignored_dirs is not None else IGNORED_SCAN_DIRS
+    found: List[str] = []
+    for root, dirnames, filenames in os.walk(dir_path):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip)
+        for fname in sorted(filenames):
+            if os.path.splitext(fname)[1] == ".c":
+                found.append(os.path.abspath(os.path.join(root, fname)))
+    return found
+
+
+def run_directory_apr_engine(
+    dir_path: str,
+    out_dir: Optional[str] = None,
+    cwe: str = "CWE-120",
+    max_retries: int = 2,
+    skip_dynamic: bool = False,
+    mock: bool = False,
+    include_dirs: Optional[Sequence[str]] = None,
+    ignored_dirs: Optional[Set[str]] = None,
+    compile_check: bool = False,
+) -> Dict[str, Any]:
+    """
+    Batch directory APR orchestrator:
+      - Recursively walks `.c` files while skipping build/VCS directories.
+      - Runs the multi-sink APR engine per file non-destructively.
+      - Writes repaired `.c` files (and diffs) under `out_dir` preserving relative paths.
+      - Never overwrites original source files.
+    """
+    use_skip_dynamic = skip_dynamic or mock
+    if not os.path.isdir(dir_path):
+        return {
+            "success": False,
+            "mode": "dir",
+            "error": f"Target directory does not exist or is not a directory: {dir_path}",
+        }
+
+    abs_dir = os.path.abspath(dir_path)
+    eff_include_dirs = [os.path.abspath(d) for d in (include_dirs or []) if d]
+    explicit_out_dir = out_dir is not None
+    eff_out_dir = (
+        os.path.abspath(out_dir)
+        if explicit_out_dir
+        else os.path.abspath(abs_dir.rstrip("\\/") + "_repaired")
+    )
+
+    if os.path.normcase(os.path.realpath(eff_out_dir)) == os.path.normcase(os.path.realpath(abs_dir)):
+        return {
+            "success": False,
+            "mode": "dir",
+            "error": f"Output directory must differ from target directory to prevent overwriting originals: {eff_out_dir}",
+        }
+
+    if explicit_out_dir:
+        os.makedirs(eff_out_dir, exist_ok=True)
+
+    c_files = discover_c_files(abs_dir, ignored_dirs=ignored_dirs)
+    logger.info(f"Batch directory scan discovered {len(c_files)} .c file(s) in {abs_dir}")
+
+    file_summaries: List[Dict[str, Any]] = []
+    all_sinks: List[Dict[str, Any]] = []
+    total_detected = 0
+    verified_count = 0
+    skipped_count = 0
+    remaining_findings = 0
+    files_repaired = 0
+    files_clean = 0
+    all_syntax_valid = True
+    all_success = True
+    compile_passed_count = 0
+    compile_failed_count = 0
+    compile_unavailable_count = 0
+
+    with tempfile.TemporaryDirectory(prefix="codeproof_dir_") as tmp_diffs:
+        for idx, c_file in enumerate(c_files):
+            rel_path = os.path.relpath(c_file, abs_dir)
+            tmp_diff_path = os.path.join(tmp_diffs, f"file_{idx}.diff")
+
+            file_res = run_multi_sink_apr_engine(
+                file_path=c_file,
+                cwe=cwe,
+                output_path=tmp_diff_path,
+                max_retries=max_retries,
+                skip_dynamic=skip_dynamic,
+                mock=mock,
+                save_fixed=False,
+                include_dirs=eff_include_dirs,
+                compile_check=compile_check,
+            )
+
+            f_detected = int(file_res.get("total_detected", 0))
+            f_verified = int(file_res.get("verified_count", 0))
+            f_skipped = int(file_res.get("skipped_count", 0))
+            f_remaining = int(file_res.get("remaining_findings", f_skipped))
+            f_syntax = bool(file_res.get("syntax_valid", False))
+            f_success = bool(file_res.get("success", False))
+            diff_text = file_res.get("diff") or ""
+            patched_code = file_res.get("patched_code") or ""
+            f_compile_fields = _extract_compile_fields(file_res)
+            f_compile_status = f_compile_fields.get("compile_status")
+
+            if compile_check:
+                if f_compile_status == "COMPILE_PASSED":
+                    compile_passed_count += 1
+                elif f_compile_status == "COMPILE_FAILED":
+                    compile_failed_count += 1
+                else:
+                    compile_unavailable_count += 1
+
+            written_fixed_path: Optional[str] = None
+            written_diff_path: Optional[str] = None
+            if f_verified > 0 and f_compile_status != "COMPILE_FAILED" and diff_text.strip() and patched_code:
+                dest_c = os.path.join(eff_out_dir, rel_path)
+                dest_diff = dest_c + ".diff"
+                _write_text_file(dest_c, patched_code)
+                _write_text_file(dest_diff, diff_text)
+                written_fixed_path = dest_c
+                written_diff_path = dest_diff
+                files_repaired += 1
+
+            if f_detected == 0:
+                files_clean += 1
+
+            total_detected += f_detected
+            verified_count += f_verified
+            skipped_count += f_skipped
+            remaining_findings += f_remaining
+            all_syntax_valid = all_syntax_valid and f_syntax
+            all_success = all_success and f_success
+
+            file_sinks: List[Dict[str, Any]] = []
+            for s in (file_res.get("sinks") or []):
+                s_copy = dict(s)
+                s_copy["file"] = rel_path
+                file_sinks.append(s_copy)
+                all_sinks.append(s_copy)
+
+            f_entry: Dict[str, Any] = {
+                "file": rel_path,
+                "source_path": c_file,
+                "fixed_output_path": written_fixed_path,
+                "diff_output_path": written_diff_path,
+                "success": f_success,
+                "total_detected": f_detected,
+                "verified_count": f_verified,
+                "skipped_count": f_skipped,
+                "remaining_findings": f_remaining,
+                "syntax_valid": f_syntax,
+                "sinks": file_sinks,
+            }
+            f_entry.update(f_compile_fields)
+            file_summaries.append(f_entry)
+
+    dir_result: Dict[str, Any] = {
+        "success": all_success,
+        "mode": "dir",
+        "skip_dynamic": use_skip_dynamic,
+        "compile_check_enabled": compile_check,
+        "target_dir": abs_dir,
+        "out_dir": eff_out_dir,
+        "include_dirs": eff_include_dirs,
+        "files_scanned": len(c_files),
+        "files_repaired": files_repaired,
+        "files_clean": files_clean,
+        "total_detected": total_detected,
+        "verified_count": verified_count,
+        "skipped_count": skipped_count,
+        "remaining_findings": remaining_findings,
+        "syntax_valid": all_syntax_valid,
+        "files": file_summaries,
+        "sinks": all_sinks,
+    }
+    if compile_check:
+        dir_result["compile_passed_count"] = compile_passed_count
+        dir_result["compile_failed_count"] = compile_failed_count
+        dir_result["compile_unavailable_count"] = compile_unavailable_count
+    return dir_result
 
 
 def _format_verifier_summary(
@@ -522,6 +1095,8 @@ def run_multi_sink_apr_engine(
     mock: bool = False,
     save_fixed: bool = False,
     fixed_output_path: Optional[str] = None,
+    include_dirs: Optional[Sequence[str]] = None,
+    compile_check: bool = False,
 ) -> Dict[str, Any]:
     """
     Full-file multi-sink APR orchestrator:
@@ -532,6 +1107,7 @@ def run_multi_sink_apr_engine(
       4. Exports consolidated patch.diff and optional repaired_<filename>.c.
     """
     use_skip_dynamic = skip_dynamic or mock
+    eff_include_dirs = [os.path.abspath(d) for d in (include_dirs or []) if d]
     logger.info(f"Initiating CodeProof Full-File Multi-Sink Scan for: {file_path} (skip_dynamic={use_skip_dynamic})")
 
     if not os.path.isfile(file_path):
@@ -540,7 +1116,12 @@ def run_multi_sink_apr_engine(
     original_code = _read_source_file(file_path)
 
     # Single-pass AST vulnerability detection
-    detected_sinks = scan_vulnerabilities(original_code, file_path=file_path, cwe_filter=None)
+    detected_sinks = scan_vulnerabilities(
+        original_code,
+        file_path=file_path,
+        cwe_filter=None,
+        include_dirs=eff_include_dirs,
+    )
     logger.info(f"Single-pass AST scan detected {len(detected_sinks)} candidate vulnerable sink(s).")
 
     working_code = original_code
@@ -581,6 +1162,7 @@ def run_multi_sink_apr_engine(
                 function_name=func_name,
                 buffer_size=buf_size,
                 scoped_verification=True,
+                include_dirs=eff_include_dirs,
             )
 
             if sink_res["success"]:
@@ -591,6 +1173,7 @@ def run_multi_sink_apr_engine(
 
                 smt_logs = sink_res["verification"].get("smt_prover", {}).get("logs", "")
                 sink_reports.append({
+                    "file": os.path.basename(file_path),
                     "function": func_name,
                     "original_line": orig_line,
                     "working_line": current_line,
@@ -617,6 +1200,7 @@ def run_multi_sink_apr_engine(
                 skip_reason = sink_res.get("error")
                 logger.warning(f"Skipping sink at original line {orig_line} ({sink_name}): {skip_reason}")
                 sink_reports.append({
+                    "file": os.path.basename(file_path),
                     "function": func_name,
                     "original_line": orig_line,
                     "working_line": current_line,
@@ -640,6 +1224,7 @@ def run_multi_sink_apr_engine(
             skipped_count += 1
             logger.error(f"Unexpected error repairing sink at original line {orig_line}: {exc}")
             sink_reports.append({
+                "file": os.path.basename(file_path),
                 "function": func_name,
                 "original_line": orig_line,
                 "working_line": current_line,
@@ -677,12 +1262,41 @@ def run_multi_sink_apr_engine(
             return {"success": False, "mode": "multi", "error": f"Failed writing repaired source file: {e}"}
 
     overall_success = (len(detected_sinks) == 0) or (verified_count > 0)
-    remaining_findings = len(scan_vulnerabilities(working_code, file_path=file_path))
+    remaining_findings = len(
+        scan_vulnerabilities(
+            working_code,
+            file_path=file_path,
+            include_dirs=eff_include_dirs,
+        )
+    )
     syntax_valid = _check_tree_sitter_syntax_valid(working_code, file_path=file_path)
-    return {
+
+    compile_result: Optional[Dict[str, Any]] = None
+    if compile_check:
+        compile_result = compare_compiler_syntax(
+            file_path,
+            working_code,
+            include_dirs=eff_include_dirs,
+        )
+        if compile_result["compile_status"] == "COMPILE_FAILED":
+            overall_success = False
+            for sr in sink_reports:
+                if sr.get("status") == "VERIFIED":
+                    sr["status"] = "COMPILE_FAILED"
+                    sr["verifier_summary"] = f"{sr.get('verifier_summary', '')} | Compile: FAIL".strip(" |")
+                    sr["error"] = "Compiler syntax gate regression (COMPILE_FAILED)."
+            verified_count = 0
+            skipped_count = len(sink_reports)
+        elif compile_result["compile_status"] == "COMPILE_PASSED":
+            for sr in sink_reports:
+                if sr.get("status") == "VERIFIED":
+                    sr["verifier_summary"] = f"{sr.get('verifier_summary', '')} | Compile: PASS".strip(" |")
+
+    out_dict: Dict[str, Any] = {
         "success": overall_success,
         "mode": "multi",
         "skip_dynamic": use_skip_dynamic,
+        "include_dirs": eff_include_dirs,
         "output_path": output_path,
         "fixed_output_path": written_fixed_path,
         "patched_code": working_code,
@@ -694,6 +1308,13 @@ def run_multi_sink_apr_engine(
         "syntax_valid": syntax_valid,
         "sinks": sink_reports,
     }
+    if compile_result is not None:
+        out_dict["compile_check"] = compile_result
+        out_dict.update(compile_result)
+        if compile_result["compile_status"] == "COMPILE_FAILED":
+            out_dict["error"] = "Compiler syntax gate failed: patched code introduced new compile error(s)."
+            out_dict["diagnostics"] = compile_result.get("compile_diagnostics", "")
+    return out_dict
 
 
 def run_apr_engine(
@@ -707,6 +1328,8 @@ def run_apr_engine(
     save_fixed: bool = False,
     fixed_output_path: Optional[str] = None,
     lang: Optional[str] = None,
+    include_dirs: Optional[Sequence[str]] = None,
+    compile_check: bool = False,
 ) -> Dict[str, Any]:
     """
     Closed-loop 4-stage neuro-symbolic APR orchestrator:
@@ -743,9 +1366,12 @@ def run_apr_engine(
             mock=mock,
             save_fixed=save_fixed,
             fixed_output_path=fixed_output_path,
+            include_dirs=include_dirs,
+            compile_check=compile_check,
         )
 
     use_skip_dynamic = skip_dynamic or mock
+    eff_include_dirs = [os.path.abspath(d) for d in (include_dirs or []) if d]
     logger.info(f"Initiating CodeProof Orchestrator for file: {file_path} (Sink line: {sink_line}, CWE: {cwe}, skip_dynamic={use_skip_dynamic})")
 
     if not os.path.isfile(file_path):
@@ -773,6 +1399,7 @@ def run_apr_engine(
         end_line=effective_end_line,
         sink_name=inferred_sink_name,
         scoped_verification=False,
+        include_dirs=eff_include_dirs,
     )
 
     if res.get("success"):
@@ -781,6 +1408,7 @@ def run_apr_engine(
         verif = res["verification"]
         smt_logs = verif.get("smt_prover", {}).get("logs", "")
         single_report = {
+            "file": os.path.basename(file_path),
             "function": "<single-sink>",
             "original_line": sink_line,
             "working_line": sink_line,
@@ -806,10 +1434,35 @@ def run_apr_engine(
                 _write_text_file(written_fixed_path, patched_code)
                 logger.info(f"Repaired C source file written to {written_fixed_path}")
 
-            return {
-                "success": True,
+            compile_result: Optional[Dict[str, Any]] = None
+            single_success = True
+            single_verified = 1
+            single_skipped = 0
+            single_err: Optional[str] = None
+            single_diag: Optional[str] = None
+            if compile_check:
+                compile_result = compare_compiler_syntax(
+                    file_path,
+                    patched_code,
+                    include_dirs=eff_include_dirs,
+                )
+                if compile_result["compile_status"] == "COMPILE_FAILED":
+                    single_success = False
+                    single_verified = 0
+                    single_skipped = 1
+                    single_report["status"] = "COMPILE_FAILED"
+                    single_report["verifier_summary"] = f"{single_report['verifier_summary']} | Compile: FAIL"
+                    single_report["error"] = "Compiler syntax gate regression (COMPILE_FAILED)."
+                    single_err = "Compiler syntax gate failed: patched code introduced new compile error(s)."
+                    single_diag = compile_result.get("compile_diagnostics", "")
+                elif compile_result["compile_status"] == "COMPILE_PASSED":
+                    single_report["verifier_summary"] = f"{single_report['verifier_summary']} | Compile: PASS"
+
+            single_out: Dict[str, Any] = {
+                "success": single_success,
                 "mode": "single",
                 "skip_dynamic": use_skip_dynamic,
+                "include_dirs": eff_include_dirs,
                 "output_path": output_path,
                 "fixed_output_path": written_fixed_path,
                 "patch": res["patch"],
@@ -817,13 +1470,26 @@ def run_apr_engine(
                 "diff": diff_content,
                 "attempts": res["attempts"],
                 "total_detected": 1,
-                "verified_count": 1,
-                "skipped_count": 0,
-                "remaining_findings": len(scan_vulnerabilities(patched_code, file_path=file_path)),
+                "verified_count": single_verified,
+                "skipped_count": single_skipped,
+                "remaining_findings": len(
+                    scan_vulnerabilities(
+                        patched_code,
+                        file_path=file_path,
+                        include_dirs=eff_include_dirs,
+                    )
+                ),
                 "syntax_valid": _check_tree_sitter_syntax_valid(patched_code, file_path=file_path),
                 "sinks": [single_report],
                 "verification": verif,
             }
+            if compile_result is not None:
+                single_out["compile_check"] = compile_result
+                single_out.update(compile_result)
+            if single_err is not None:
+                single_out["error"] = single_err
+                single_out["diagnostics"] = single_diag
+            return single_out
         except Exception as e:
             return {"success": False, "error": f"Failed writing output diff file: {e}"}
 
@@ -833,6 +1499,8 @@ def run_apr_engine(
     return {
         "success": False,
         "mode": "single",
+        "skip_dynamic": use_skip_dynamic,
+        "include_dirs": eff_include_dirs,
         "patched_code": original_code,
         "diff": "",
         "total_detected": 1,
@@ -841,6 +1509,7 @@ def run_apr_engine(
         "remaining_findings": 1,
         "syntax_valid": _check_tree_sitter_syntax_valid(original_code, file_path=file_path),
         "sinks": [{
+            "file": os.path.basename(file_path),
             "function": "<single-sink>",
             "original_line": sink_line,
             "working_line": sink_line,

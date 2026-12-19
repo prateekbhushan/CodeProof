@@ -1,7 +1,7 @@
 import os
 import re
 import logging
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Sequence, Tuple
 
 from slicer.ast_parser import ASTNode, parse_code, HAS_TREE_SITTER
 from verifier.taint_tracer import (
@@ -13,6 +13,7 @@ from verifier.taint_tracer import (
     _extract_function_name,
     _extract_call_info,
     _find_enclosing_function_node,
+    _load_code_and_header_context,
     _lookup_dest_buffer,
     _resolve_strncpy_copy_len,
     _split_c_args,
@@ -119,6 +120,8 @@ def _resolve_target_capacity(
     global_buffers: Optional[Dict[str, int]] = None,
     func_text: Optional[str] = None,
     func_start_line: Optional[int] = None,
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> Optional[int]:
     """Resolves buffer capacity for a local/global variable, local alias, struct field, or caller parameter."""
     if code is not None:
@@ -136,6 +139,8 @@ def _resolve_target_capacity(
             global_buffers=global_buffers,
             func_text=func_text,
             func_start_line=func_start_line,
+            file_path=file_path,
+            include_dirs=include_dirs,
         )
         return cap
 
@@ -438,6 +443,8 @@ def _synthesize_bounded_scanf(
     global_buffers: Optional[Dict[str, int]] = None,
     func_text: Optional[str] = None,
     func_start_line: Optional[int] = None,
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> Optional[str]:
     """Rewrites every unbounded %s specifier in scanf/sscanf/fscanf using each destination's capacity."""
     fmt_idx = 0 if sink_name == "scanf" else 1
@@ -473,6 +480,8 @@ def _synthesize_bounded_scanf(
                 global_buffers=global_buffers,
                 func_text=func_text,
                 func_start_line=func_start_line,
+                file_path=file_path,
+                include_dirs=include_dirs,
             )
             if cap is not None and cap > 1:
                 replaced_any = True
@@ -546,6 +555,7 @@ def pure_python_cfg_fallback_generator(
     code: str,
     cwe: str,
     sink_line: Optional[int] = None,
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> str:
     """Deterministic AST-guided C patch synthesizer with tree-sitter syntax validation."""
     if cwe.upper() in ("C23-KR", "C23-MAIN", "ALL"):
@@ -553,9 +563,12 @@ def pure_python_cfg_fallback_generator(
         if legacy_patch is not None:
             return legacy_patch[0]
 
-    macros = _extract_macros(code)
+    macros, struct_fields_by_type, struct_fields = _load_code_and_header_context(
+        code,
+        file_path=file_path,
+        include_dirs=include_dirs,
+    )
     global_buffers = _extract_global_buffer_sizes(code, macros)
-    struct_fields_by_type, struct_fields = _extract_typed_struct_fields(code, macros)
     struct_types = set(struct_fields_by_type.keys())
     func_code, ret_stmt, func_start_line = _get_enclosing_function_details(code, sink_line)
     func_name: Optional[str] = None
@@ -663,6 +676,8 @@ def pure_python_cfg_fallback_generator(
                 global_buffers=global_buffers,
                 func_text=func_code,
                 func_start_line=func_start_line,
+                file_path=file_path,
+                include_dirs=include_dirs,
             )
             return bounded_scanf or orig_stmt or f"/* Unresolvable scanf buffer capacity */"
 
@@ -687,6 +702,8 @@ def pure_python_cfg_fallback_generator(
             global_buffers=global_buffers,
             func_text=func_code,
             func_start_line=func_start_line,
+            file_path=file_path,
+            include_dirs=include_dirs,
         )
         if buf_size is None:
             return orig_stmt or f"/* Unknown buffer capacity for {dest_expr} in {sink_name} */"
@@ -810,6 +827,7 @@ def generate_constrained_patch(
     cwe: str,
     code: Optional[str] = None,
     sink_line: Optional[int] = None,
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> str:
     """Synthesizes a grammar-constrained C patch and validates its AST syntax."""
     if CODEPROOF_RUN_LLM:
@@ -828,7 +846,13 @@ def generate_constrained_patch(
     _, _, _, call_end_line = _extract_sink_call_span_at_line(code, sink_line)
     legacy_patch = _synthesize_legacy_c_modernization(code, sink_line) if cwe.upper() in ("C23-KR", "C23-MAIN", "ALL") else None
     val_end_line = legacy_patch[1] if legacy_patch is not None else call_end_line
-    patch = pure_python_cfg_fallback_generator(file_path, code, cwe, sink_line=sink_line)
+    patch = pure_python_cfg_fallback_generator(
+        file_path,
+        code,
+        cwe,
+        sink_line=sink_line,
+        include_dirs=include_dirs,
+    )
     if not validate_cfg_grammar(patch) and not _validate_patched_code_syntax(code, patch, sink_line, end_line=val_end_line):
         logger.warning("Generated candidate failed tree-sitter C syntax check.")
     return patch

@@ -3,7 +3,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from typing import Optional
+from typing import Optional, Tuple
 
 # Ensure UTF-8 output encoding on Windows consoles
 if hasattr(sys.stdout, "reconfigure"):
@@ -23,7 +23,12 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from adapters import get_adapter
-from engine import run_apr_engine, write_markdown_audit_report
+from engine import (
+    run_apr_engine,
+    run_directory_apr_engine,
+    write_json_audit_report,
+    write_markdown_audit_report,
+)
 
 console = Console(force_terminal=True, color_system="truecolor")
 
@@ -116,9 +121,30 @@ def _confirm_and_apply_overwrite(
 @click.command(name="codeproof")
 @click.option(
     "--file", "-f",
-    required=True,
+    required=False,
+    default=None,
     type=click.Path(path_type=str),
-    help="Path to the vulnerable source file."
+    help="Path to the vulnerable source file (mutually exclusive with --dir)."
+)
+@click.option(
+    "--dir", "target_dir",
+    required=False,
+    default=None,
+    type=click.Path(path_type=str),
+    help="Directory to recursively scan for .c files (mutually exclusive with -f)."
+)
+@click.option(
+    "--out-dir",
+    required=False,
+    default=None,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Output directory for repaired .c files in --dir mode (preserves relative paths)."
+)
+@click.option(
+    "--include-dir", "-I", "include_dirs",
+    multiple=True,
+    type=click.Path(file_okay=False, path_type=str),
+    help="Additional local header search directory for quoted #include \"...\" directives (repeatable)."
 )
 @click.option(
     "--sink-line", "-s",
@@ -190,8 +216,24 @@ def _confirm_and_apply_overwrite(
     type=click.Path(dir_okay=False, writable=True),
     help="Export a structured Markdown security & modernization audit report."
 )
+@click.option(
+    "--json", "json_out",
+    required=False,
+    default=None,
+    type=click.Path(dir_okay=False, writable=True),
+    help="Export a machine-readable JSON audit report (schema v1.1.0)."
+)
+@click.option(
+    "--compile-check",
+    is_flag=True,
+    default=False,
+    help="Run real compiler syntax/warning regression gate (clang/gcc -fsyntax-only -Wall -Wextra)."
+)
 def main(
-    file: str,
+    file: Optional[str],
+    target_dir: Optional[str],
+    out_dir: Optional[str],
+    include_dirs: Tuple[str, ...],
     sink_line: Optional[int],
     cwe: str,
     output: str,
@@ -203,6 +245,8 @@ def main(
     lang: Optional[str],
     preview_diff: bool,
     report_md: Optional[str],
+    json_out: Optional[str],
+    compile_check: bool,
 ):
     """
     CodeProof: End-to-end AST-guided neuro-symbolic Automated Program Repair (APR) CLI framework.
@@ -212,6 +256,134 @@ def main(
     header_text.append("CodeProof APR Framework\n", style="bold cyan")
     header_text.append("AST-Guided Neuro-Symbolic Vulnerability Remediation", style="dim white")
     console.print(Panel(header_text, title="[CodeProof Security Suite]", border_style="cyan"))
+
+    eff_include_dirs = list(include_dirs) if include_dirs else []
+
+    # Mutual exclusivity check for -f and --dir
+    if file and target_dir:
+        console.print(Panel(
+            "Options --file (-f) and --dir are mutually exclusive. Provide exactly one.",
+            title="[Invalid Input]",
+            border_style="red",
+        ))
+        sys.exit(1)
+    if not file and not target_dir:
+        console.print(Panel(
+            "Specify either --file (-f) <path> or --dir <directory>.",
+            title="[Invalid Input]",
+            border_style="red",
+        ))
+        sys.exit(1)
+
+    # Batch Directory Scanning Mode (--dir)
+    if target_dir is not None:
+        if not os.path.exists(target_dir):
+            console.print(Panel(f"Target directory does not exist: {target_dir}", title="[Invalid Input]", border_style="red"))
+            sys.exit(1)
+        if not os.path.isdir(target_dir):
+            console.print(Panel(f"Target path is not a directory: {target_dir}", title="[Invalid Input]", border_style="red"))
+            sys.exit(1)
+
+        dir_table = Table(title="Execution Targets", border_style="blue", show_header=True, header_style="bold magenta")
+        dir_table.add_column("Parameter", style="cyan")
+        dir_table.add_column("Value", style="bold yellow")
+        dir_table.add_row("Target Directory", os.path.abspath(target_dir))
+        dir_table.add_row(
+            "Output Directory",
+            os.path.abspath(out_dir) if out_dir else os.path.abspath(os.path.abspath(target_dir).rstrip("\\/") + "_repaired"),
+        )
+        if eff_include_dirs:
+            dir_table.add_row("Include Dirs (-I)", ", ".join(os.path.abspath(d) for d in eff_include_dirs))
+        dir_table.add_row("Target CWE", f"Auto-Detect ({cwe}+)")
+        dir_table.add_row("Skip Dynamic Verification", str(skip_dynamic or mock))
+        if compile_check:
+            dir_table.add_row("Compiler Syntax Gate", "Enabled (-fsyntax-only -Wall -Wextra)")
+        console.print(dir_table)
+        console.print()
+
+        with console.status("[bold green]Scanning directory and running non-destructive multi-file repair...", spinner="dots"):
+            try:
+                dir_results = run_directory_apr_engine(
+                    dir_path=target_dir,
+                    out_dir=out_dir,
+                    cwe=cwe,
+                    skip_dynamic=skip_dynamic,
+                    mock=mock,
+                    include_dirs=eff_include_dirs,
+                    compile_check=compile_check,
+                )
+            except Exception as e:
+                console.print(Panel(f"Engine crash: {e}", title="Fatal Error", border_style="red"))
+                sys.exit(1)
+
+        if dir_results.get("error") and "files" not in dir_results:
+            console.print(Panel(dir_results["error"], title="[Invalid Input]", border_style="red"))
+            sys.exit(1)
+
+        files_scanned = dir_results.get("files_scanned", 0)
+        files_repaired = dir_results.get("files_repaired", 0)
+        total_detected = dir_results.get("total_detected", 0)
+        verified_count = dir_results.get("verified_count", 0)
+        skipped_count = dir_results.get("skipped_count", 0)
+
+        border = "green" if dir_results.get("success") else "yellow"
+        console.print(Panel(
+            f"Directory Scan Complete: {files_scanned} file(s) scanned, {files_repaired} repaired "
+            f"({verified_count}/{total_detected} sink(s) verified, {skipped_count} skipped).",
+            title="[Batch Directory Scan Complete]",
+            border_style=border,
+        ))
+
+        batch_table = Table(
+            title="Batch Directory Repair Summary",
+            border_style="cyan",
+            show_header=True,
+            header_style="bold magenta",
+        )
+        batch_table.add_column("File", style="cyan")
+        batch_table.add_column("Detected", style="yellow", justify="right")
+        batch_table.add_column("Repaired", style="bold green", justify="right")
+        batch_table.add_column("Skipped", style="yellow", justify="right")
+        batch_table.add_column("Remaining", style="magenta", justify="right")
+        batch_table.add_column("Syntax Valid", style="bold")
+        if compile_check:
+            batch_table.add_column("Compile", style="bold")
+
+        for fitem in dir_results.get("files", []):
+            syn_ok = fitem.get("syntax_valid", True)
+            syn_cell = "[bold green]PASS[/bold green]" if syn_ok else "[bold red]FAIL[/bold red]"
+            row = [
+                str(fitem.get("file", "")),
+                str(fitem.get("total_detected", 0)),
+                str(fitem.get("verified_count", 0)),
+                str(fitem.get("skipped_count", 0)),
+                str(fitem.get("remaining_findings", 0)),
+                syn_cell,
+            ]
+            if compile_check:
+                cc_st = str(fitem.get("compile_status") or "UNAVAILABLE")
+                if cc_st == "COMPILE_PASSED":
+                    row.append("[bold green]COMPILE_PASSED[/bold green]")
+                elif cc_st == "COMPILE_FAILED":
+                    row.append("[bold red]COMPILE_FAILED[/bold red]")
+                else:
+                    row.append("[bold yellow]UNAVAILABLE[/bold yellow]")
+            batch_table.add_row(*row)
+
+        if dir_results.get("files"):
+            console.print(batch_table)
+            console.print()
+
+        console.print(f"[bold green]Repaired Output Directory:[/bold green] [yellow]{os.path.abspath(dir_results['out_dir'])}[/yellow]")
+        if report_md:
+            write_markdown_audit_report(report_md, target_dir, dir_results)
+            console.print(f"[bold green]Markdown Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(report_md)}[/yellow]")
+        if json_out:
+            write_json_audit_report(json_out, target_dir, dir_results)
+            console.print(f"[bold green]JSON Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(json_out)}[/yellow]")
+        console.print()
+
+        sys.exit(0 if dir_results.get("success") else 1)
 
     if not os.path.exists(file):
         console.print(Panel(f"Target file does not exist: {file}", title="[Invalid Input]", border_style="red"))
@@ -238,6 +410,8 @@ def main(
     table.add_row("Sink Line", "Auto-Scan (Full File)" if is_auto_scan else str(sink_line))
     table.add_row("Target CWE", f"Auto-Detect ({cwe}+)" if is_auto_scan else cwe)
     table.add_row("Output Diff Path", os.path.abspath(output))
+    if eff_include_dirs:
+        table.add_row("Include Dirs (-I)", ", ".join(os.path.abspath(d) for d in eff_include_dirs))
     if save_fixed or repaired_out:
         fixed_preview = (
             os.path.abspath(repaired_out)
@@ -246,6 +420,8 @@ def main(
         )
         table.add_row("Save Repaired File", fixed_preview)
     table.add_row("Skip Dynamic Verification", str(skip_dynamic or mock))
+    if compile_check:
+        table.add_row("Compiler Syntax Gate", "Enabled (-fsyntax-only -Wall -Wextra)")
 
     console.print(table)
     console.print()
@@ -268,6 +444,8 @@ def main(
                 save_fixed=save_fixed or bool(repaired_out),
                 fixed_output_path=repaired_out,
                 lang=adapter.language,
+                include_dirs=eff_include_dirs,
+                compile_check=compile_check,
             )
         except Exception as e:
             console.print(Panel(f"Engine crash: {e}", title="Fatal Error", border_style="red"))
@@ -328,12 +506,31 @@ def main(
             console.print(summary_table)
             console.print()
 
+        if results.get("compile_status") is not None:
+            cc_st = results["compile_status"]
+            cc_color = "green" if cc_st == "COMPILE_PASSED" else ("red" if cc_st == "COMPILE_FAILED" else "yellow")
+            console.print(
+                f"[bold {cc_color}]Compiler Syntax Gate:[/bold {cc_color}] [bold {cc_color}]{cc_st}[/bold {cc_color}] "
+                f"(compiler={results.get('compiler') or 'none'}, "
+                f"errors: {results.get('orig_errors', 0)}->{results.get('patched_errors', 0)} [new: {results.get('new_errors', 0)}], "
+                f"warnings: {results.get('orig_warnings', 0)}->{results.get('patched_warnings', 0)} [new: {results.get('new_warnings', 0)}])"
+            )
+            if cc_st == "COMPILE_FAILED" and results.get("compile_diagnostics"):
+                console.print(Panel(
+                    Syntax(results["compile_diagnostics"], "text", theme="ansi_dark"),
+                    title="Compiler Diagnostics",
+                    border_style="red",
+                ))
+
         console.print(f"[bold green]Consolidated Patch Diff Exported To:[/bold green] [yellow]{os.path.abspath(output)}[/yellow]")
         if results.get("fixed_output_path"):
             console.print(f"[bold green]Repaired C Source Exported To:[/bold green] [yellow]{os.path.abspath(results['fixed_output_path'])}[/yellow]")
         if report_md:
             write_markdown_audit_report(report_md, file, results)
             console.print(f"[bold green]Markdown Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(report_md)}[/yellow]")
+        if json_out:
+            write_json_audit_report(json_out, file, results)
+            console.print(f"[bold green]JSON Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(json_out)}[/yellow]")
         console.print()
 
         diff_text = results.get("diff") or ""
@@ -367,6 +564,9 @@ def main(
         if report_md:
             write_markdown_audit_report(report_md, file, results)
             console.print(f"[bold green]Markdown Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(report_md)}[/yellow]")
+        if json_out:
+            write_json_audit_report(json_out, file, results)
+            console.print(f"[bold green]JSON Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(json_out)}[/yellow]")
         console.print()
 
         # Syntax Highlighted Patch Diff
@@ -392,6 +592,14 @@ def main(
         verif_table.add_row("Dynamic Sanitizer (Clang ASan/UBSan)", asan_status, san_data.get("logs", "Passed")[:60])
         verif_table.add_row("Static Taint Tracer (Semgrep AST)", "PASSED", verif_data.get("taint_tracer", {}).get("logs", "Passed")[:60])
         verif_table.add_row("Symbolic Prover (Microsoft Z3 SMT)", "PASSED", verif_data.get("smt_prover", {}).get("logs", "Passed")[:60])
+        if results.get("compile_status") is not None:
+            cc_st = results["compile_status"]
+            cc_style = "bold green" if cc_st == "COMPILE_PASSED" else "bold yellow"
+            verif_table.add_row(
+                "Compiler Syntax Gate (-fsyntax-only)",
+                f"[{cc_style}]{cc_st}[/{cc_style}]",
+                f"new_errors={results.get('new_errors', 0)}, new_warnings={results.get('new_warnings', 0)}",
+            )
 
         console.print(verif_table)
 
@@ -420,6 +628,9 @@ def main(
         if report_md:
             write_markdown_audit_report(report_md, file, results)
             console.print(f"[bold green]Markdown Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(report_md)}[/yellow]")
+        if json_out:
+            write_json_audit_report(json_out, file, results)
+            console.print(f"[bold green]JSON Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(json_out)}[/yellow]")
         sys.exit(1)
 
 

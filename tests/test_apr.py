@@ -2237,3 +2237,480 @@ void cleanup_buf(char *p) {
     assert "Z3 SMT" in md_text
     assert "VERIFIED" in md_text
     assert src_file.read_text(encoding="utf-8") == code
+
+
+def test_local_header_macro_and_struct_repair_and_z3_verify(tmp_path):
+    from verifier.taint_tracer import extract_local_header_context, resolve_buffer_capacity_for_target
+
+    defs_h_code = """#ifndef DEFS_H
+#define DEFS_H
+
+#include <stddef.h>
+#define HDR_BUF 40
+#define HDR_ROWS 4
+
+typedef struct {
+    char name[HDR_BUF];
+    char tags[HDR_ROWS][HDR_BUF];
+} Record;
+
+#endif
+"""
+    c_code = """#include "defs.h"
+#include <string.h>
+
+void set_name(Record *rec, const char *src) {
+    strcpy(rec->name, src);
+}
+"""
+    inc_dir = tmp_path / "include"
+    inc_dir.mkdir()
+    defs_h = inc_dir / "defs.h"
+    defs_h.write_text(defs_h_code, encoding="utf-8")
+
+    src_c = tmp_path / "record.c"
+    src_c.write_text(c_code, encoding="utf-8")
+    diff_file = tmp_path / "record.diff"
+    json_file = tmp_path / "record.json"
+
+    # Direct header context extraction + -I resolution check
+    hdr_macros, hdr_by_type, hdr_flat = extract_local_header_context(
+        c_code,
+        file_path=str(src_c),
+        include_dirs=[str(inc_dir)],
+    )
+    assert hdr_macros["HDR_BUF"] == 40
+    assert hdr_by_type["Record"]["name"] == 40
+    assert hdr_by_type["Record"]["tags[]"] == 40
+    assert hdr_flat["name"] == 40
+
+    # resolve_buffer_capacity_for_target resolves header struct field capacity
+    assert resolve_buffer_capacity_for_target(
+        c_code,
+        target_lines=(5, 5),
+        file_path=str(src_c),
+        include_dirs=[str(inc_dir)],
+    ) == 40
+
+    # Full scan + repair + Z3 verify via CLI with -I and --json
+    runner = CliRunner()
+    cli_res = runner.invoke(
+        cli_main,
+        [
+            "-f", str(src_c),
+            "-I", str(inc_dir),
+            "-o", str(diff_file),
+            "--json", str(json_file),
+            "--save-fixed",
+            "--skip-dynamic",
+        ],
+        input="n\n",
+    )
+    assert cli_res.exit_code == 0, cli_res.output
+    repaired_c = tmp_path / "repaired_record.c"
+    assert repaired_c.exists()
+    repaired_text = repaired_c.read_text(encoding="utf-8")
+    assert "if (strlen(src) < 40)" in repaired_text
+    assert "strcpy(rec->name, src);" in repaired_text
+
+    # Header and original .c remain completely untouched
+    assert defs_h.read_text(encoding="utf-8") == defs_h_code
+    assert src_c.read_text(encoding="utf-8") == c_code
+
+    # Verify JSON report records Z3 verification against 40 bytes
+    import json
+    payload = json.loads(json_file.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "1.1.0"
+    assert payload["summary"]["total_detected"] == 1
+    assert payload["summary"]["verified_count"] == 1
+    assert payload["summary"]["skipped_count"] == 0
+    assert payload["summary"]["remaining_findings"] == 0
+    assert payload["summary"]["syntax_valid"] is True
+    sink = payload["sinks"][0]
+    assert sink["function"] == "set_name"
+    assert sink["sink"] == "strcpy"
+    assert sink["cwe"] == "CWE-120"
+    assert sink["status"] == "VERIFIED"
+    assert "40" in sink["smt_assertion"]
+    assert "Z3: PASS" in sink["verifier_summary"]
+
+
+def test_cli_dir_batch_scan_out_dir_json_and_report_md(tmp_path):
+    import json
+
+    scan_dir = tmp_path / "repo"
+    sub_dir = scan_dir / "src"
+    build_dir = scan_dir / "build"
+    out_dir = tmp_path / "repaired_repo"
+    sub_dir.mkdir(parents=True)
+    build_dir.mkdir(parents=True)
+
+    vuln_code = """#include <stdio.h>
+#include <string.h>
+
+void greet(const char *user) {
+    char msg[24];
+    strcpy(msg, user);
+}
+"""
+    clean_code = """#include <stdio.h>
+#include <string.h>
+
+void safe_greet(const char *user) {
+    char msg[24];
+    if (strlen(user) < 24) {
+        strcpy(msg, user);
+    }
+}
+"""
+    ignored_build_code = """#include <string.h>
+void ignored_fn(const char *s) {
+    char b[8];
+    strcpy(b, s);
+}
+"""
+    vuln_file = sub_dir / "vuln.c"
+    clean_file = scan_dir / "clean.c"
+    ignored_file = build_dir / "ignored.c"
+    vuln_file.write_text(vuln_code, encoding="utf-8")
+    clean_file.write_text(clean_code, encoding="utf-8")
+    ignored_file.write_text(ignored_build_code, encoding="utf-8")
+
+    json_file = tmp_path / "batch.json"
+    report_md = tmp_path / "batch_report.md"
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "--dir", str(scan_dir),
+            "--out-dir", str(out_dir),
+            "--json", str(json_file),
+            "--report-md", str(report_md),
+            "--skip-dynamic",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Batch Directory Repair Summary" in res.output
+
+    # Mutual exclusivity check (-f and --dir together must fail)
+    mut_res = runner.invoke(cli_main, ["-f", str(vuln_file), "--dir", str(scan_dir)])
+    assert mut_res.exit_code != 0
+
+    # Originals untouched
+    assert vuln_file.read_text(encoding="utf-8") == vuln_code
+    assert clean_file.read_text(encoding="utf-8") == clean_code
+    assert ignored_file.read_text(encoding="utf-8") == ignored_build_code
+
+    # Repaired file written under --out-dir preserving relative structure; clean/ignored not rewritten
+    repaired_vuln = out_dir / "src" / "vuln.c"
+    assert repaired_vuln.exists()
+    assert "if (strlen(user) < 24)" in repaired_vuln.read_text(encoding="utf-8")
+    assert not (out_dir / "clean.c").exists()
+    assert not (out_dir / "build" / "ignored.c").exists()
+
+    # Verify JSON counts and per-sink telemetry schema
+    payload = json.loads(json_file.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "1.1.0"
+    assert payload["mode"] == "dir"
+    assert payload["summary"]["files_scanned"] == 2
+    assert payload["summary"]["files_repaired"] == 1
+    assert payload["summary"]["files_clean"] == 1
+    assert payload["summary"]["total_detected"] == 1
+    assert payload["summary"]["verified_count"] == 1
+    assert payload["summary"]["skipped_count"] == 0
+    assert payload["summary"]["remaining_findings"] == 0
+    assert payload["summary"]["syntax_valid"] is True
+
+    required_keys = {
+        "file", "function", "sink", "cwe",
+        "original_line", "working_line", "status",
+        "slice_lines", "smt_assertion", "verifier_summary", "patch_preview",
+    }
+    assert len(payload["sinks"]) == 1
+    assert required_keys.issubset(payload["sinks"][0].keys())
+    assert payload["sinks"][0]["file"].replace("\\", "/") == "src/vuln.c"
+    assert payload["sinks"][0]["status"] == "VERIFIED"
+
+    # Consolidated Markdown audit report written
+    md_text = report_md.read_text(encoding="utf-8")
+    assert "# CodeProof Multi-File Security & Modernization Audit Report" in md_text
+    assert "Files Scanned | 2" in md_text
+    assert "src/vuln.c" in md_text.replace("\\", "/")
+
+
+def test_local_header_cycle_safety(tmp_path):
+    from verifier.taint_tracer import extract_local_header_context
+
+    a_h = tmp_path / "a.h"
+    b_h = tmp_path / "b.h"
+    c_file = tmp_path / "cycle.c"
+
+    a_h.write_text('#include "b.h"\n#define BUF_A (BUF_B + 16)\ntypedef struct { char msg[BUF_A]; } MsgA;\n', encoding="utf-8")
+    b_h.write_text('#include "a.h"\n#define BUF_B 16\n', encoding="utf-8")
+    c_code = '#include "a.h"\n#include <string.h>\nvoid f(MsgA *m, const char *s) {\n    strcpy(m->msg, s);\n}\n'
+    c_file.write_text(c_code, encoding="utf-8")
+
+    hdr_macros, hdr_by_type, hdr_flat = extract_local_header_context(c_code, file_path=str(c_file))
+    assert hdr_macros["BUF_B"] == 16
+    assert hdr_macros["BUF_A"] == 32
+    assert hdr_by_type["MsgA"]["msg"] == 32
+    assert hdr_flat["msg"] == 32
+
+    findings = scan_vulnerabilities(c_code, file_path=str(c_file))
+    assert len(findings) == 1
+    assert findings[0]["buffer_size"] == 32
+
+
+def test_compile_check_passed_in_json_and_markdown(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+
+    code = """#include <stdio.h>
+#include <string.h>
+
+void greet(const char *s) {
+    char buf[16];
+    strcpy(buf, s);
+}
+"""
+    src_c = tmp_path / "cc_pass.c"
+    src_c.write_text(code, encoding="utf-8")
+    diff_file = tmp_path / "cc_pass.diff"
+    json_file = tmp_path / "cc_pass.json"
+    report_md = tmp_path / "cc_pass.md"
+
+    calls = []
+
+    def fake_which(name):
+        return "/usr/bin/clang" if name == "clang" else None
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        # Pre-existing legacy warning on both orig and patched -> 0 new warnings, 0 new errors
+        stderr = f"{cmd[-1]}:4:24: warning: unused parameter 'x' [-Wunused-parameter]\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "-f", str(src_c),
+            "-o", str(diff_file),
+            "--json", str(json_file),
+            "--report-md", str(report_md),
+            "--compile-check",
+            "--skip-dynamic",
+        ],
+        input="n\n",
+    )
+    assert res.exit_code == 0, res.output
+    assert len(calls) == 2
+    assert "-fsyntax-only" in calls[0]
+    assert "-Wall" in calls[0]
+    assert "-Wextra" in calls[0]
+    assert f"-I" in calls[1]
+    assert str(tmp_path) in calls[1]
+
+    payload = json.loads(json_file.read_text(encoding="utf-8"))
+    assert payload["success"] is True
+    assert payload["compile_status"] == "COMPILE_PASSED"
+    assert payload["compiler"] == "/usr/bin/clang"
+    assert payload["orig_errors"] == 0
+    assert payload["patched_errors"] == 0
+    assert payload["new_errors"] == 0
+    assert payload["orig_warnings"] == 1
+    assert payload["patched_warnings"] == 1
+    assert payload["new_warnings"] == 0
+    assert payload["summary"]["compile_status"] == "COMPILE_PASSED"
+    assert payload["files"][0]["compile_status"] == "COMPILE_PASSED"
+
+    md_text = report_md.read_text(encoding="utf-8")
+    assert "COMPILE_PASSED" in md_text
+    assert "new: 0" in md_text
+    assert src_c.read_text(encoding="utf-8") == code
+
+
+def test_compile_check_regression_guard_marks_failed(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+
+    code = """#include <stdio.h>
+#include <string.h>
+
+void copy_msg(const char *s) {
+    char buf[16];
+    strcpy(buf, s);
+}
+"""
+    src_c = tmp_path / "cc_fail.c"
+    src_c.write_text(code, encoding="utf-8")
+    diff_file = tmp_path / "cc_fail.diff"
+    json_file = tmp_path / "cc_fail.json"
+    report_md = tmp_path / "cc_fail.md"
+
+    run_idx = {"n": 0}
+
+    def fake_which(name):
+        return "/usr/bin/clang" if name == "clang" else None
+
+    def fake_run(cmd, **kwargs):
+        run_idx["n"] += 1
+        if run_idx["n"] == 1:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        diag = f"{cmd[-1]}:6:5: error: undeclared identifier 'bad_symbol'\n"
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=diag)
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "-f", str(src_c),
+            "-o", str(diff_file),
+            "--json", str(json_file),
+            "--report-md", str(report_md),
+            "--compile-check",
+            "--skip-dynamic",
+        ],
+        input="n\n",
+    )
+    assert res.exit_code == 1
+    assert "COMPILE_FAILED" in res.output
+    assert src_c.read_text(encoding="utf-8") == code
+
+    payload = json.loads(json_file.read_text(encoding="utf-8"))
+    assert payload["success"] is False
+    assert payload["compile_status"] == "COMPILE_FAILED"
+    assert payload["orig_errors"] == 0
+    assert payload["patched_errors"] == 1
+    assert payload["new_errors"] == 1
+    assert "undeclared identifier 'bad_symbol'" in payload["compile_diagnostics"]
+    assert payload["summary"]["verified_count"] == 0
+    assert payload["sinks"][0]["status"] == "COMPILE_FAILED"
+
+    md_text = report_md.read_text(encoding="utf-8")
+    assert "COMPILE_FAILED" in md_text
+    assert "## Compiler Syntax Gate Diagnostics" in md_text
+    assert "undeclared identifier 'bad_symbol'" in md_text
+
+
+def test_compile_check_unavailable_when_no_compiler(tmp_path, monkeypatch):
+    import json
+    import shutil
+    from verifier.c_sanitizer import compare_compiler_syntax, run_compiler_syntax_check
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    code = """#include <stdio.h>
+#include <string.h>
+
+void f(const char *s) {
+    char buf[16];
+    strcpy(buf, s);
+}
+"""
+    src_c = tmp_path / "cc_unavail.c"
+    src_c.write_text(code, encoding="utf-8")
+
+    single = run_compiler_syntax_check(str(src_c))
+    assert single == {
+        "status": "UNAVAILABLE",
+        "compiler": None,
+        "errors": 0,
+        "warnings": 0,
+        "diagnostics": "",
+    }
+
+    cmp_res = compare_compiler_syntax(str(src_c), code)
+    assert cmp_res["compile_status"] == "UNAVAILABLE"
+    assert cmp_res["compiler"] is None
+    assert cmp_res["new_errors"] == 0
+    assert cmp_res["new_warnings"] == 0
+
+    json_file = tmp_path / "cc_unavail.json"
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "-f", str(src_c),
+            "-o", str(tmp_path / "cc_unavail.diff"),
+            "--json", str(json_file),
+            "--compile-check",
+            "--skip-dynamic",
+        ],
+        input="n\n",
+    )
+    assert res.exit_code == 0, res.output
+    payload = json.loads(json_file.read_text(encoding="utf-8"))
+    assert payload["compile_status"] == "UNAVAILABLE"
+    assert payload["compiler"] is None
+
+
+def test_external_c_validation_script_end_to_end(tmp_path, monkeypatch):
+    import json
+    import shutil
+    import subprocess
+    from benchmarks.run_external_c_check import main as ext_main
+
+    ext_dir = tmp_path / "external_repo"
+    ext_dir.mkdir()
+    out_dir = tmp_path / "external_out"
+    json_file = tmp_path / "external.json"
+
+    vuln_code = """#include <stdio.h>
+#include <string.h>
+
+void copy_user(const char *u) {
+    char name[32];
+    strcpy(name, u);
+}
+"""
+    safe_code = """#include <stdio.h>
+#include <string.h>
+
+void safe_copy(const char *u) {
+    char name[32];
+    if (strlen(u) < 32) {
+        strcpy(name, u);
+    }
+}
+"""
+    vuln_file = ext_dir / "vuln.c"
+    safe_file = ext_dir / "safe.c"
+    vuln_file.write_text(vuln_code, encoding="utf-8")
+    safe_file.write_text(safe_code, encoding="utf-8")
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/clang" if name == "clang" else None)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+
+    rc = ext_main([
+        "--dir", str(ext_dir),
+        "--out-dir", str(out_dir),
+        "--json", str(json_file),
+    ])
+    assert rc == 0
+    assert vuln_file.read_text(encoding="utf-8") == vuln_code
+    assert safe_file.read_text(encoding="utf-8") == safe_code
+    assert (out_dir / "vuln.c").exists()
+    assert not (out_dir / "safe.c").exists()
+
+    payload = json.loads(json_file.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "1.1.0"
+    assert payload["mode"] == "dir"
+    assert payload["summary"]["files_scanned"] == 2
+    assert payload["summary"]["verified_count"] == 1
+    assert payload["summary"]["compile_passed_count"] == 2
+    assert payload["summary"]["compile_failed_count"] == 0
+    assert payload["summary"]["compile_unavailable_count"] == 0

@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import json
 import logging
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Dict, Any, List, Optional, Sequence, Set, Tuple
 
 from slicer.ast_parser import ASTNode, parse_code
 
@@ -177,9 +177,9 @@ def _eval_c_int_expr(expr: str, macros: Dict[str, int]) -> Optional[int]:
     return _eval_c_int_ast(tree, macros)
 
 
-def _extract_macros(code: str) -> Dict[str, int]:
+def _extract_macros(code: str, base_macros: Optional[Dict[str, int]] = None) -> Dict[str, int]:
     """Extracts integer #define constants and simple parenthesized constant expressions."""
-    macros: Dict[str, int] = {}
+    macros: Dict[str, int] = dict(base_macros) if base_macros else {}
     # Join backslash-continued #define directives
     joined = re.sub(r'\\\r?\n', ' ', code)
     for line in joined.splitlines():
@@ -556,6 +556,175 @@ def _extract_struct_field_sizes(code: str, macros: Dict[str, int]) -> Dict[str, 
     return flat
 
 
+_LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+_C_COMMENT_OR_STRING_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|(/\*.*?\*/|//[^\r\n]*)',
+    re.DOTALL,
+)
+
+
+def _strip_c_comments_keep_strings(code: str) -> str:
+    """Removes C line and block comments while preserving quoted strings (e.g. #include \"...\")."""
+    return _C_COMMENT_OR_STRING_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else " ",
+        code,
+    )
+
+
+def _merge_struct_fields(
+    base_by_type: Dict[str, Dict[str, int]],
+    base_flat: Dict[str, int],
+    override_by_type: Dict[str, Dict[str, int]],
+    override_flat: Dict[str, int],
+) -> Tuple[Dict[str, Dict[str, int]], Dict[str, int]]:
+    """Merges struct field capacity maps without mutating caller dicts."""
+    merged_by_type: Dict[str, Dict[str, int]] = {
+        tname: dict(fields) for tname, fields in base_by_type.items()
+    }
+    for tname, fields in override_by_type.items():
+        merged_by_type.setdefault(tname, {}).update(fields)
+    merged_flat: Dict[str, int] = dict(base_flat)
+    merged_flat.update(override_flat)
+    return merged_by_type, merged_flat
+
+
+def _canonical_path(path: str) -> str:
+    """Returns a normalized canonical path key safe for cycle detection on Windows/POSIX."""
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _resolve_local_header_path(
+    include_name: str,
+    current_dir: Optional[str],
+    root_dir: Optional[str],
+    include_dirs: Sequence[str],
+) -> Optional[str]:
+    """Resolves a quoted local header path relative to current/root dirs and -I include dirs."""
+    search_dirs: List[str] = []
+    seen_dirs: Set[str] = set()
+    for d in [current_dir, root_dir, *include_dirs]:
+        if not d:
+            continue
+        norm_d = _canonical_path(d)
+        if norm_d not in seen_dirs:
+            seen_dirs.add(norm_d)
+            search_dirs.append(d)
+
+    for base_dir in search_dirs:
+        candidate = os.path.normpath(os.path.join(base_dir, include_name))
+        if os.path.isfile(candidate):
+            return os.path.realpath(os.path.abspath(candidate))
+    return None
+
+
+def extract_local_header_context(
+    code: str,
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
+    max_depth: int = 3,
+) -> Tuple[Dict[str, int], Dict[str, Dict[str, int]], Dict[str, int]]:
+    """
+    Recursively extracts integer `#define` macros and `struct` / `typedef struct`
+    fixed-size char/byte array declarations (1D and 2D) from quoted local `#include "..."`
+    headers only (never `<...>` system headers).
+
+    Includes cycle protection via canonical visited paths and a recursion depth cap.
+    Returns `(header_macros, header_struct_fields_by_type, header_struct_fields_flat)`.
+    """
+    if not code or "#include" not in code or '"' not in code:
+        return {}, {}, {}
+
+    eff_include_dirs: List[str] = [d for d in (include_dirs or []) if d]
+    root_dir: Optional[str] = None
+    visited: Set[str] = set()
+    if file_path:
+        abs_fp = os.path.abspath(file_path)
+        root_dir = os.path.dirname(abs_fp)
+        if os.path.isfile(abs_fp):
+            visited.add(_canonical_path(abs_fp))
+
+    if not root_dir and not eff_include_dirs:
+        return {}, {}, {}
+
+    # Fast check to avoid walking files when only system <...> includes are present
+    if not re.search(r'^\s*#\s*include\s*"', code, re.MULTILINE):
+        return {}, {}, {}
+
+    header_contents: List[str] = []
+
+    def _collect_from_source(source_text: str, current_dir: Optional[str], depth: int) -> None:
+        if depth >= max_depth:
+            return
+        cleaned = _strip_c_comments_keep_strings(source_text)
+        for line in cleaned.splitlines():
+            m = _LOCAL_INCLUDE_RE.match(line)
+            if not m:
+                continue
+            inc_name = m.group(1).strip()
+            if not inc_name:
+                continue
+            resolved = _resolve_local_header_path(inc_name, current_dir, root_dir, eff_include_dirs)
+            if not resolved:
+                continue
+            canon = _canonical_path(resolved)
+            if canon in visited:
+                continue
+            visited.add(canon)
+            try:
+                with open(resolved, "r", encoding="utf-8", errors="replace") as hf:
+                    hdr_text = hf.read()
+            except OSError:
+                continue
+
+            _collect_from_source(hdr_text, os.path.dirname(resolved), depth + 1)
+            header_contents.append(_strip_c_comments_keep_strings(hdr_text))
+
+    _collect_from_source(code, root_dir, 0)
+    if not header_contents:
+        return {}, {}, {}
+
+    # Post-order macro extraction with fixed-point retry for cross-header dependencies
+    hdr_macros: Dict[str, int] = {}
+    for hdr_text in header_contents:
+        hdr_macros = _extract_macros(hdr_text, base_macros=hdr_macros)
+    for _ in range(2):
+        prev_count = len(hdr_macros)
+        for hdr_text in header_contents:
+            evaluated = _extract_macros(hdr_text, base_macros=hdr_macros)
+            for k, v in evaluated.items():
+                if k not in hdr_macros:
+                    hdr_macros[k] = v
+        if len(hdr_macros) == prev_count:
+            break
+
+    hdr_by_type: Dict[str, Dict[str, int]] = {}
+    hdr_flat: Dict[str, int] = {}
+    for hdr_text in header_contents:
+        s_by_type, s_flat = _extract_typed_struct_fields(hdr_text, hdr_macros)
+        hdr_by_type, hdr_flat = _merge_struct_fields(hdr_by_type, hdr_flat, s_by_type, s_flat)
+
+    return hdr_macros, hdr_by_type, hdr_flat
+
+
+def _load_code_and_header_context(
+    code: str,
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
+    max_depth: int = 3,
+) -> Tuple[Dict[str, int], Dict[str, Dict[str, int]], Dict[str, int]]:
+    """Loads merged macro and struct field capacities from local headers plus the target C file."""
+    hdr_macros, hdr_by_type, hdr_flat = extract_local_header_context(
+        code,
+        file_path=file_path,
+        include_dirs=include_dirs,
+        max_depth=max_depth,
+    )
+    eff_macros = _extract_macros(code, base_macros=hdr_macros)
+    local_by_type, local_flat = _extract_typed_struct_fields(code, eff_macros)
+    eff_by_type, eff_flat = _merge_struct_fields(hdr_by_type, hdr_flat, local_by_type, local_flat)
+    return eff_macros, eff_by_type, eff_flat
+
+
 def _extract_struct_var_types(text: str, struct_types: Set[str]) -> Dict[str, str]:
     """Maps variable/parameter names in `text` to known struct/typedef names."""
     if not struct_types:
@@ -877,18 +1046,31 @@ def resolve_buffer_capacity(
     root: Optional[ASTNode] = None,
     func_text: Optional[str] = None,
     func_start_line: Optional[int] = None,
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> Tuple[Optional[str], Optional[int]]:
     """
     Shared buffer capacity lookup across taint_tracer, constrained_gen, and smt_prover.
-    Resolves local arrays/heap allocations, local aliases, struct fields, file-scope globals,
-    and sound same-file interprocedural pointer-parameter bounds (min across all callers).
+    Resolves local arrays/heap allocations, local aliases, struct fields (including local headers),
+    file-scope globals, and sound same-file interprocedural pointer-parameter bounds (min across all callers).
     """
     if not dest_expr:
         return None, None
 
-    eff_macros = macros if macros is not None else _extract_macros(code)
+    hdr_macros: Dict[str, int] = {}
+    hdr_by_type: Dict[str, Dict[str, int]] = {}
+    hdr_flat: Dict[str, int] = {}
+    if macros is None or struct_fields_by_type is None or struct_fields is None:
+        hdr_macros, hdr_by_type, hdr_flat = extract_local_header_context(
+            code,
+            file_path=file_path,
+            include_dirs=include_dirs,
+        )
+
+    eff_macros = macros if macros is not None else _extract_macros(code, base_macros=hdr_macros)
     if struct_fields_by_type is None or struct_fields is None:
-        s_by_type, s_flat = _extract_typed_struct_fields(code, eff_macros)
+        local_by_type, local_flat = _extract_typed_struct_fields(code, eff_macros)
+        s_by_type, s_flat = _merge_struct_fields(hdr_by_type, hdr_flat, local_by_type, local_flat)
         struct_fields_by_type = s_by_type if struct_fields_by_type is None else struct_fields_by_type
         struct_fields = s_flat if struct_fields is None else struct_fields
     struct_types = set(struct_fields_by_type.keys())
@@ -999,10 +1181,15 @@ def resolve_buffer_capacity(
 def resolve_buffer_capacity_for_target(
     code: str,
     target_lines: Optional[Tuple[int, int]] = None,
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> Optional[int]:
     """Resolves the exact destination buffer capacity referenced within target_lines (or enclosing function)."""
-    macros = _extract_macros(code)
-    struct_fields_by_type, struct_fields = _extract_typed_struct_fields(code, macros)
+    macros, struct_fields_by_type, struct_fields = _load_code_and_header_context(
+        code,
+        file_path=file_path,
+        include_dirs=include_dirs,
+    )
 
     root: Optional[ASTNode] = None
     try:
@@ -1053,6 +1240,8 @@ def resolve_buffer_capacity_for_target(
                                 root=root,
                                 func_text=curr_fn.text,
                                 func_start_line=curr_fn.start_line,
+                                file_path=file_path,
+                                include_dirs=include_dirs,
                             )
                             if cap is not None:
                                 return cap
@@ -1118,6 +1307,8 @@ def resolve_buffer_capacity_for_target(
                 root=root,
                 func_text=enclosing.text if enclosing is not None else None,
                 func_start_line=enclosing.start_line if enclosing is not None else None,
+                file_path=file_path,
+                include_dirs=include_dirs,
             )
             if resolved_cap is not None:
                 return resolved_cap
@@ -1878,11 +2069,16 @@ def _scan_ast_tree_sitter(
     code: str,
     cwe_filter: Optional[str],
     target_lines: Optional[Tuple[int, int]] = None,
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Single-pass tree-sitter AST scanner for vulnerable sinks."""
-    macros = _extract_macros(code)
+    macros, struct_fields_by_type, struct_fields = _load_code_and_header_context(
+        code,
+        file_path=file_path,
+        include_dirs=include_dirs,
+    )
     global_buffers = _extract_global_buffer_sizes(code, macros, root=root)
-    struct_fields_by_type, struct_fields = _extract_typed_struct_fields(code, macros)
     struct_types = set(struct_fields_by_type.keys())
     global_decl_text = "\n".join(c.text for c in root.children if c.type_name != "function_definition")
     global_var_types = _extract_struct_var_types(re.sub(r'\{[^{}]*\}', ' ', global_decl_text), struct_types)
@@ -2101,6 +2297,8 @@ def _scan_ast_tree_sitter(
                         root=root,
                         func_text=curr_func_text,
                         func_start_line=curr_func_start,
+                        file_path=file_path,
+                        include_dirs=include_dirs,
                     )
 
                 is_guarded = any(
@@ -2174,6 +2372,8 @@ def _scan_ast_tree_sitter(
                         root=root,
                         func_text=curr_func_text,
                         func_start_line=curr_func_start,
+                        file_path=file_path,
+                        include_dirs=include_dirs,
                     )
                 if buf_size is not None and buf_size > 0 and raw_target:
                     copy_len = _resolve_strncpy_copy_len(args[2], raw_target, buf_size, macros)
@@ -2333,10 +2533,18 @@ def _scan_ast_tree_sitter(
     return findings
 
 
-def _scan_fallback_lines(code: str, cwe_filter: Optional[str]) -> List[Dict[str, Any]]:
+def _scan_fallback_lines(
+    code: str,
+    cwe_filter: Optional[str],
+    file_path: str = "",
+    include_dirs: Optional[Sequence[str]] = None,
+) -> List[Dict[str, Any]]:
     """Single-pass regex fallback scanner when tree-sitter is unavailable."""
-    macros = _extract_macros(code)
-    struct_fields = _extract_struct_field_sizes(code, macros)
+    macros, _, struct_fields = _load_code_and_header_context(
+        code,
+        file_path=file_path,
+        include_dirs=include_dirs,
+    )
     lines = code.splitlines()
     findings: List[Dict[str, Any]] = []
     curr_func = "<global>"
@@ -2500,20 +2708,35 @@ def scan_vulnerabilities(
     file_path: str = "",
     cwe_filter: Optional[str] = None,
     target_lines: Optional[Tuple[int, int]] = None,
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Single-pass AST/TaintTracer scanner across the entire file.
     Detects vulnerable sink lines, enclosing functions, CWE classifications,
-    and destination buffer capacities (stack, heap, and struct fields).
+    and destination buffer capacities (stack, heap, struct fields, and local headers).
     """
     uaf_findings = _scan_cwe416_use_after_free(code, cwe_filter, target_lines=target_lines)
     try:
         root = parse_code(code, file_path=file_path or None)
         if root.children and any(c.type_name == "function_definition" for c in root.children):
-            res = _scan_ast_tree_sitter(root, code, cwe_filter, target_lines=target_lines) + uaf_findings
+            res = _scan_ast_tree_sitter(
+                root,
+                code,
+                cwe_filter,
+                target_lines=target_lines,
+                file_path=file_path,
+                include_dirs=include_dirs,
+            ) + uaf_findings
             res.sort(key=lambda item: item["line"])
             return res
-        ast_findings = _scan_ast_tree_sitter(root, code, cwe_filter, target_lines=target_lines)
+        ast_findings = _scan_ast_tree_sitter(
+            root,
+            code,
+            cwe_filter,
+            target_lines=target_lines,
+            file_path=file_path,
+            include_dirs=include_dirs,
+        )
         if ast_findings or uaf_findings:
             res = ast_findings + uaf_findings
             res.sort(key=lambda item: item["line"])
@@ -2521,7 +2744,7 @@ def scan_vulnerabilities(
     except Exception as e:
         logger.warning(f"AST scan failed ({e}), falling back to line scanner.")
 
-    findings = _scan_fallback_lines(code, cwe_filter) + uaf_findings
+    findings = _scan_fallback_lines(code, cwe_filter, file_path=file_path, include_dirs=include_dirs) + uaf_findings
     findings.sort(key=lambda item: item["line"])
     if target_lines is not None:
         return [f for f in findings if target_lines[0] <= f["line"] <= target_lines[1]]
@@ -2533,6 +2756,7 @@ def verify_taint_tracer(
     code: str,
     target_lines: Optional[Tuple[int, int]] = None,
     use_semgrep: bool = True,
+    include_dirs: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     AST taint-reachability verifier.
@@ -2609,7 +2833,7 @@ def verify_taint_tracer(
                 _SEMGREP_STATE = "unavailable"
                 logger.warning(f"Semgrep execution failed: {e}. Caching fallback to internal AST taint tracer.")
 
-    all_findings = scan_vulnerabilities(code, file_path=file_path, target_lines=target_lines)
+    all_findings = scan_vulnerabilities(code, file_path=file_path, target_lines=target_lines, include_dirs=include_dirs)
     if target_lines is not None:
         start_l, end_l = target_lines
         findings = [f for f in all_findings if start_l <= f["line"] <= end_l]
