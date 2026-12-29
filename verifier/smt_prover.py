@@ -33,7 +33,10 @@ def _resolve_limit_expr(rhs_val: str, buffer_size: int, macros: Dict[str, int]) 
         return int(rhs)
     if rhs in macros:
         return macros[rhs]
-    m_sizeof = re.match(r'^sizeof\s*\(\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?\s*\)(?:\s*-\s*(\d+))?$', rhs)
+    m_sizeof = re.match(
+        r'^sizeof\s*\(\s*[A-Za-z_]\w*(?:\s*\[[^\[\]]+\])?(?:(?:->|\.)[A-Za-z_]\w*(?:\s*\[[^\[\]]+\])?)*\s*\)(?:\s*-\s*(\d+))?$',
+        rhs,
+    )
     if m_sizeof:
         sub = int(m_sizeof.group(1)) if m_sizeof.group(1) else 0
         return buffer_size - sub
@@ -1177,7 +1180,7 @@ def verify_smt_prover(
 
     # 2c. Parse safe bounded calls: snprintf(dst, N, ...), vsnprintf(dst, N, ...), fgets(dst, N, ...)
     bounded_call = re.search(
-        r'\b(snprintf|vsnprintf|fgets)\s*\(\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?(?:\s*\[[^\[\]]+\])?\s*,\s*([A-Za-z_0-9]+|sizeof\s*\([^)]+\)(?:\s*-\s*\d+)?)\s*,',
+        r'\b(snprintf|vsnprintf|fgets)\s*\(\s*(?:\(\s*(?:(?:const|volatile|unsigned|signed)\s+)*(?:char|wchar_t|uint8_t|int8_t|byte|void)\s*\*+\s*\)\s*)*[A-Za-z_]\w*(?:\s*\[[^\[\]]+\])?(?:(?:->|\.)[A-Za-z_]\w*(?:\s*\[[^\[\]]+\])?)*\s*,\s*([A-Za-z_0-9]+|sizeof\s*\([^)]+\)(?:\s*-\s*\d+)?)\s*,',
         check_code,
     )
     if bounded_call:

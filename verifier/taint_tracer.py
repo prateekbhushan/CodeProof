@@ -278,6 +278,49 @@ def _extract_alias_rhs_target(rhs: str) -> Optional[str]:
     return None
 
 
+_STACK_DECL_PREFIX_RE = re.compile(
+    r'^\s*(?:(?:static|const|volatile|register|auto|extern)\s+)*'
+    r'(?:(?:unsigned|signed)\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+(.+?)\s*;?\s*$'
+)
+_DECL_ARRAY_2D_RE = re.compile(r'^([A-Za-z_]\w*)\s*\[\s*([^\[\];]*?)\s*\]\s*\[\s*([^\[\];]+?)\s*\](?:\s*=.*)?$')
+_DECL_ARRAY_1D_RE = re.compile(r'^([A-Za-z_]\w*)\s*\[\s*([^\[\];]+?)\s*\](?:\s*=.*)?$')
+
+
+def _extract_stack_array_decls(clean: str, macros: Dict[str, int]) -> List[Tuple[str, Optional[int], bool]]:
+    """
+    Extracts all 1D/2D stack char/byte array declarators from a single declaration statement,
+    including multi-variable declarations like `char a[16], b[32];` or `char a[16], *p = a, b[4][8];`.
+    Returns list of `(name, capacity_or_None, is_2d)`.
+    """
+    results: List[Tuple[str, Optional[int], bool]] = []
+    # Match statements after any leading block brace or semicolon on the line
+    for stmt in re.split(r'[;{}]', clean):
+        m = _STACK_DECL_PREFIX_RE.match(stmt)
+        if not m:
+            continue
+        rhs = m.group(1).strip()
+        if not rhs or rhs.startswith("("):
+            continue
+        for item in _split_c_args(rhs):
+            part = item.strip()
+            if not part or part.startswith("*"):
+                continue
+            m2 = _DECL_ARRAY_2D_RE.match(part)
+            if m2:
+                name, rows_expr, cols_expr = m2.group(1), m2.group(2).strip(), m2.group(3).strip()
+                rows_ok = (not rows_expr) or ((_resolve_size_token(rows_expr, macros) or 0) > 0)
+                cols_val = _resolve_size_token(cols_expr, macros)
+                cap = cols_val if (rows_ok and cols_val is not None and cols_val > 0) else None
+                results.append((name, cap, True))
+                continue
+            m1 = _DECL_ARRAY_1D_RE.match(part)
+            if m1:
+                name, sz_expr = m1.group(1), m1.group(2).strip()
+                cap = _resolve_size_token(sz_expr, macros)
+                results.append((name, cap, False))
+    return results
+
+
 def _extract_function_buffers_and_aliases(
     text: str,
     macros: Dict[str, int],
@@ -293,12 +336,6 @@ def _extract_function_buffers_and_aliases(
     aliases: Dict[str, str] = {}
     in_block_comment = False
 
-    stack_2d_re = re.compile(
-        r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]*?)\s*\]\s*\[\s*([^\[\];]+?)\s*\]'
-    )
-    stack_re = re.compile(
-        r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]+?)\s*\](?!\s*\[)'
-    )
     malloc_re = re.compile(
         r'\b([A-Za-z_]\w*)\s*=\s*(?:\([^)]*\)\s*)?(?:malloc|realloc)\s*\(([^;]+?)\)\s*;'
     )
@@ -332,27 +369,21 @@ def _extract_function_buffers_and_aliases(
         clean = re.sub(r'//.*', '', stripped).strip()
         matched_alloc_or_stack = False
 
-        for m in stack_2d_re.finditer(clean):
-            name, rows_expr, cols_expr = m.group(1), m.group(2).strip(), m.group(3).strip()
-            rows_ok = (not rows_expr) or ((_resolve_size_token(rows_expr, macros) or 0) > 0)
-            cols_val = _resolve_size_token(cols_expr, macros)
-            buffers.pop(name, None)
-            aliases.pop(name, None)
-            if rows_ok and cols_val is not None and cols_val > 0:
-                buffers[f"{name}[]"] = cols_val
+        for name, cap, is_2d in _extract_stack_array_decls(clean, macros):
+            if is_2d:
+                buffers.pop(name, None)
+                aliases.pop(name, None)
+                if cap is not None:
+                    buffers[f"{name}[]"] = cap
+                else:
+                    buffers.pop(f"{name}[]", None)
             else:
                 buffers.pop(f"{name}[]", None)
-            matched_alloc_or_stack = True
-
-        for m in stack_re.finditer(clean):
-            val = _resolve_size_token(m.group(2), macros)
-            name = m.group(1)
-            buffers.pop(f"{name}[]", None)
-            if val is not None:
-                buffers[name] = val
-            else:
-                buffers.pop(name, None)
-            aliases.pop(name, None)
+                if cap is not None:
+                    buffers[name] = cap
+                else:
+                    buffers.pop(name, None)
+                aliases.pop(name, None)
             matched_alloc_or_stack = True
 
         if include_heap:
@@ -430,22 +461,13 @@ def _resolve_size_token(tok: str, macros: Dict[str, int]) -> Optional[int]:
 
 
 def _extract_buffer_sizes(text: str, macros: Dict[str, int]) -> Dict[str, int]:
-    """Extracts static stack array sizes (1D & 2D row capacities) and dynamic heap allocation capacities."""
+    """Extracts static stack array sizes (1D, 2D, and multi-declarator) and dynamic heap allocation capacities."""
     buffers: Dict[str, int] = {}
-    for m in re.finditer(
-        r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]*?)\s*\]\s*\[\s*([^\[\];]+?)\s*\]',
-        text,
-    ):
-        rows_expr, cols_expr = m.group(2).strip(), m.group(3).strip()
-        rows_ok = (not rows_expr) or ((_resolve_size_token(rows_expr, macros) or 0) > 0)
-        cols_val = _resolve_size_token(cols_expr, macros)
-        if rows_ok and cols_val is not None and cols_val > 0:
-            buffers[f"{m.group(1)}[]"] = cols_val
-
-    for m in re.finditer(r'\b(?:unsigned\s+|signed\s+)?(?:char|wchar_t|uint8_t|int8_t|byte)\s+([A-Za-z_]\w*)\s*\[\s*([^\[\];]+?)\s*\](?!\s*\[)', text):
-        val = _resolve_size_token(m.group(2), macros)
-        if val is not None:
-            buffers[m.group(1)] = val
+    for line in text.splitlines():
+        clean = re.sub(r'//.*', '', line).strip()
+        for name, cap, is_2d in _extract_stack_array_decls(clean, macros):
+            if cap is not None:
+                buffers[f"{name}[]" if is_2d else name] = cap
 
     for m in re.finditer(r'\b([A-Za-z_]\w*)\s*=\s*(?:\([^)]*\)\s*)?(?:malloc|realloc)\s*\(([^;]+?)\)\s*;', text):
         name, arg_s = m.group(1), m.group(2).split(",")[-1]
@@ -521,6 +543,77 @@ def _extract_global_buffer_sizes(
     return _extract_buffer_sizes(_strip_brace_blocks(code), macros)
 
 
+def _extract_struct_nested_refs(code: str) -> Dict[str, List[Tuple[str, str]]]:
+    """Extracts embedded struct member references: `{StructName: [(member_name, NestedTypeName)]}`."""
+    refs: Dict[str, List[Tuple[str, str]]] = {}
+    pattern = re.compile(r'(typedef\s+)?\bstruct(?:\s+([A-Za-z_]\w*))?\s*\{([^}]*)\}\s*([A-Za-z_]\w*)?\s*;', re.DOTALL)
+    field_re = re.compile(
+        r'^\s*(?:const\s+|volatile\s+)?(?:struct\s+)?([A-Za-z_]\w*)\s+([A-Za-z_]\w*)(?:\s*\[[^\[\]]*\])?\s*$'
+    )
+    skip_types = {
+        "char", "wchar_t", "uint8_t", "int8_t", "byte", "int", "short", "long",
+        "unsigned", "signed", "float", "double", "void", "size_t", "ssize_t",
+        "uint16_t", "int16_t", "uint32_t", "int32_t", "uint64_t", "int64_t",
+        "bool", "_Bool",
+    }
+    for m in pattern.finditer(code):
+        is_typedef, tag_name, body, trailing_name = m.groups()
+        member_pairs: List[Tuple[str, str]] = []
+        for stmt in body.split(";"):
+            clean_stmt = re.sub(r'//.*', '', stmt)
+            clean_stmt = re.sub(r'/\*.*?\*/', '', clean_stmt, flags=re.DOTALL).strip()
+            if not clean_stmt or "*" in clean_stmt:
+                continue
+            fm = field_re.match(clean_stmt)
+            if fm:
+                ftype, fname = fm.groups()
+                if ftype not in skip_types:
+                    member_pairs.append((fname, ftype))
+        if not member_pairs:
+            continue
+        if tag_name:
+            refs.setdefault(tag_name, []).extend(member_pairs)
+        if is_typedef and trailing_name:
+            refs.setdefault(trailing_name, []).extend(member_pairs)
+    return refs
+
+
+def _flatten_nested_struct_fields(
+    by_type: Dict[str, Dict[str, int]],
+    flat: Dict[str, int],
+    nested_refs: Dict[str, List[Tuple[str, str]]],
+    max_depth: int = 4,
+) -> Tuple[Dict[str, Dict[str, int]], Dict[str, int]]:
+    """Expands embedded struct member chains (e.g. `Context.cfg.name -> 36`) with cycle/depth safety."""
+    if not nested_refs:
+        return by_type, flat
+    out_by_type: Dict[str, Dict[str, int]] = {k: dict(v) for k, v in by_type.items()}
+    out_flat: Dict[str, int] = dict(flat)
+    for _ in range(max_depth):
+        changed = False
+        for owner_type, pairs in nested_refs.items():
+            owner_map = out_by_type.setdefault(owner_type, {})
+            for member_name, nested_type in pairs:
+                if nested_type == owner_type:
+                    continue
+                nested_map = out_by_type.get(nested_type)
+                if not nested_map:
+                    continue
+                for sub_field, cap in list(nested_map.items()):
+                    if sub_field.count(".") >= max_depth:
+                        continue
+                    chained = f"{member_name}.{sub_field}"
+                    if chained not in owner_map:
+                        owner_map[chained] = cap
+                        out_flat.setdefault(chained, cap)
+                        changed = True
+        if not changed:
+            break
+    # Drop empty placeholder dicts so non-buffer structs don't pollute struct_types
+    out_by_type = {k: v for k, v in out_by_type.items() if v}
+    return out_by_type, out_flat
+
+
 def _extract_typed_struct_fields(
     code: str,
     macros: Dict[str, int],
@@ -547,7 +640,8 @@ def _extract_typed_struct_fields(
             flat.update(fields)
             if tag_name and fields:
                 by_type.setdefault(tag_name, {}).update(fields)
-    return by_type, flat
+    nested_refs = _extract_struct_nested_refs(code)
+    return _flatten_nested_struct_fields(by_type, flat, nested_refs)
 
 
 def _extract_struct_field_sizes(code: str, macros: Dict[str, int]) -> Dict[str, int]:
@@ -699,9 +793,13 @@ def extract_local_header_context(
 
     hdr_by_type: Dict[str, Dict[str, int]] = {}
     hdr_flat: Dict[str, int] = {}
+    hdr_nested_refs: Dict[str, List[Tuple[str, str]]] = {}
     for hdr_text in header_contents:
         s_by_type, s_flat = _extract_typed_struct_fields(hdr_text, hdr_macros)
         hdr_by_type, hdr_flat = _merge_struct_fields(hdr_by_type, hdr_flat, s_by_type, s_flat)
+        for owner, pairs in _extract_struct_nested_refs(hdr_text).items():
+            hdr_nested_refs.setdefault(owner, []).extend(pairs)
+    hdr_by_type, hdr_flat = _flatten_nested_struct_fields(hdr_by_type, hdr_flat, hdr_nested_refs)
 
     return hdr_macros, hdr_by_type, hdr_flat
 
@@ -722,6 +820,9 @@ def _load_code_and_header_context(
     eff_macros = _extract_macros(code, base_macros=hdr_macros)
     local_by_type, local_flat = _extract_typed_struct_fields(code, eff_macros)
     eff_by_type, eff_flat = _merge_struct_fields(hdr_by_type, hdr_flat, local_by_type, local_flat)
+    local_nested_refs = _extract_struct_nested_refs(code)
+    if local_nested_refs:
+        eff_by_type, eff_flat = _flatten_nested_struct_fields(eff_by_type, eff_flat, local_nested_refs)
     return eff_macros, eff_by_type, eff_flat
 
 
@@ -1722,6 +1823,22 @@ def _lookup_struct_field_cap(
     return struct_fields.get(field_name)
 
 
+_SIMPLE_PTR_CAST_RE = re.compile(
+    r'^(?:\(\s*(?:(?:const|volatile|unsigned|signed)\s+)*(?:char|wchar_t|uint8_t|int8_t|byte|void)\s*\*+\s*\)\s*)+'
+)
+
+
+def _strip_simple_ptr_cast(expr: str) -> str:
+    """Strips leading C pointer casts such as `(char *)`, `(unsigned char *)`, or `(void *)`."""
+    s = expr.strip()
+    while True:
+        m = _SIMPLE_PTR_CAST_RE.match(s)
+        if not m:
+            break
+        s = s[m.end():].strip()
+    return s
+
+
 def _lookup_dest_buffer(
     dest_expr: Optional[str],
     func_buffers: Dict[str, int],
@@ -1732,7 +1849,12 @@ def _lookup_dest_buffer(
 ) -> Tuple[Optional[str], Optional[int]]:
     if not dest_expr:
         return None, None
-    cleaned = re.sub(r'^&\s*', '', dest_expr.strip())
+    cleaned = _strip_simple_ptr_cast(re.sub(r'^&\s*', '', dest_expr.strip()))
+    while cleaned.startswith("(") and cleaned.endswith(")"):
+        inner = cleaned[1:-1].strip()
+        if not inner:
+            break
+        cleaned = _strip_simple_ptr_cast(inner)
     m_plain = re.match(r'^([A-Za-z_]\w*)$', cleaned)
     if m_plain:
         var = m_plain.group(1)
@@ -1742,11 +1864,12 @@ def _lookup_dest_buffer(
             root_var = _resolve_alias_target(var, func_aliases)
             if root_var in func_buffers:
                 return var, func_buffers[root_var]
-            m_alias_field = re.match(r'^([A-Za-z_]\w*)(?:->|\.)([A-Za-z_]\w*)$', root_var)
+            m_alias_field = re.match(r'^([A-Za-z_]\w*)(?:->|\.)([A-Za-z_]\w*(?:(?:\.|->)[A-Za-z_]\w*)*)$', root_var)
             if m_alias_field:
+                field_chain = re.sub(r'->', '.', m_alias_field.group(2))
                 cap = _lookup_struct_field_cap(
                     m_alias_field.group(1),
-                    m_alias_field.group(2),
+                    field_chain,
                     struct_fields,
                     func_aliases=func_aliases,
                     struct_fields_by_type=struct_fields_by_type,
@@ -1754,17 +1877,26 @@ def _lookup_dest_buffer(
                 )
                 return var, cap
         return var, None
-    m_field_row = re.match(r'^(([A-Za-z_]\w*)(?:->|\.)([A-Za-z_]\w*))\s*\[\s*[^\[\]]+\s*\]$', cleaned)
-    if m_field_row:
-        cap = _lookup_struct_field_cap(
-            m_field_row.group(2),
-            f"{m_field_row.group(3)}[]",
-            struct_fields,
-            func_aliases=func_aliases,
-            struct_fields_by_type=struct_fields_by_type,
-            struct_var_types=struct_var_types,
-        )
-        return cleaned, cap
+    m_chain = re.match(
+        r'^([A-Za-z_]\w*)(?:\s*\[\s*[^\[\]]+\s*\])?((?:(?:->|\.)[A-Za-z_]\w*(?:\s*\[\s*[^\[\]]+\s*\])?)+)$',
+        cleaned,
+    )
+    if m_chain:
+        base_var = m_chain.group(1)
+        tail = m_chain.group(2)
+        ends_with_idx = bool(re.search(r'\[\s*[^\[\]]+\s*\]$', tail))
+        norm_segments = re.findall(r'(?:->|\.)([A-Za-z_]\w*)', tail)
+        if norm_segments:
+            chain_key = ".".join(norm_segments) + ("[]" if ends_with_idx else "")
+            cap = _lookup_struct_field_cap(
+                base_var,
+                chain_key,
+                struct_fields,
+                func_aliases=func_aliases,
+                struct_fields_by_type=struct_fields_by_type,
+                struct_var_types=struct_var_types,
+            )
+            return cleaned, cap
     m_row = re.match(r'^([A-Za-z_]\w*)\s*\[\s*[^\[\]]+\s*\]$', cleaned)
     if m_row:
         arr_name = m_row.group(1)
@@ -1776,17 +1908,6 @@ def _lookup_dest_buffer(
             if f"{root_arr}[]" in func_buffers:
                 return cleaned, func_buffers[f"{root_arr}[]"]
         return cleaned, None
-    m_field = re.match(r'^(([A-Za-z_]\w*)(?:->|\.)([A-Za-z_]\w*))$', cleaned)
-    if m_field:
-        cap = _lookup_struct_field_cap(
-            m_field.group(2),
-            m_field.group(3),
-            struct_fields,
-            func_aliases=func_aliases,
-            struct_fields_by_type=struct_fields_by_type,
-            struct_var_types=struct_var_types,
-        )
-        return m_field.group(1), cap
     return cleaned, None
 
 
@@ -2085,6 +2206,11 @@ def _scan_ast_tree_sitter(
     call_graph_cache: Optional[Dict[str, Any]] = None
     findings: List[Dict[str, Any]] = []
     seen_lines: set = set()
+    guard_seq = [0]
+
+    def _next_guard_id() -> int:
+        guard_seq[0] += 1
+        return guard_seq[0]
 
     def walk(
         node: ASTNode,
@@ -2098,6 +2224,8 @@ def _scan_ast_tree_sitter(
         freed_ptrs: Set[str],
         stmt_end_line: Optional[int] = None,
         following_stmts: Optional[List[ASTNode]] = None,
+        guard_ids: Optional[List[int]] = None,
+        stale_guards_by_ptr: Optional[Dict[str, Set[int]]] = None,
     ) -> None:
         nonlocal call_graph_cache
         curr_func = func_name
@@ -2106,6 +2234,8 @@ def _scan_ast_tree_sitter(
         curr_func_text = func_text
         curr_var_types = func_var_types
         curr_freed = freed_ptrs
+        curr_guard_ids = guard_ids if guard_ids is not None else []
+        curr_stale = stale_guards_by_ptr if stale_guards_by_ptr is not None else {}
 
         if node.type_name == "function_definition":
             if target_lines is not None and (node.end_line < target_lines[0] or node.start_line > target_lines[1]):
@@ -2117,6 +2247,7 @@ def _scan_ast_tree_sitter(
             curr_var_types = dict(global_var_types)
             curr_var_types.update(_extract_struct_var_types(node.text, struct_types))
             curr_freed = set()
+            curr_stale = {}
 
             legacy_info = inspect_legacy_c_signature(node, code)
             if legacy_info is not None:
@@ -2155,9 +2286,12 @@ def _scan_ast_tree_sitter(
 
             cond_text = cond_node.text if cond_node else ""
             freed_before = set(curr_freed)
+            stale_before = {k: set(v) for k, v in curr_stale.items()}
             if cond_node is not None:
-                walk(cond_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, curr_freed)
+                walk(cond_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, curr_freed, guard_ids=curr_guard_ids, stale_guards_by_ptr=curr_stale)
             cons_freed = set(freed_before)
+            cons_stale = {k: set(v) for k, v in stale_before.items()}
+            cons_gid = _next_guard_id() if cond_text else None
             if consequence_node is not None:
                 walk(
                     consequence_node,
@@ -2169,10 +2303,13 @@ def _scan_ast_tree_sitter(
                     curr_func_text,
                     curr_var_types,
                     cons_freed,
+                    guard_ids=curr_guard_ids + ([cons_gid] if cons_gid is not None else []),
+                    stale_guards_by_ptr=cons_stale,
                 )
             alt_freed = set(freed_before)
+            alt_stale = {k: set(v) for k, v in stale_before.items()}
             if alternative_node is not None:
-                walk(alternative_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, alt_freed)
+                walk(alternative_node, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, alt_freed, guard_ids=curr_guard_ids, stale_guards_by_ptr=alt_stale)
 
             guarded_non_null = _extract_non_null_guarded_ptrs(cond_text, is_early_exit=False)
             if alternative_node is None:
@@ -2181,14 +2318,23 @@ def _scan_ast_tree_sitter(
                         if gp in curr_freed and gp not in cons_freed:
                             curr_freed.discard(gp)
                     curr_freed.update(cons_freed)
+                    for k, v in cons_stale.items():
+                        curr_stale.setdefault(k, set()).update(v)
             else:
                 merged: Set[str] = set()
+                merged_stale: Dict[str, Set[int]] = {}
                 if not _branch_always_exits(consequence_node):
                     merged |= cons_freed
+                    for k, v in cons_stale.items():
+                        merged_stale.setdefault(k, set()).update(v)
                 if not _branch_always_exits(alternative_node):
                     merged |= alt_freed
+                    for k, v in alt_stale.items():
+                        merged_stale.setdefault(k, set()).update(v)
                 curr_freed.clear()
                 curr_freed.update(merged)
+                curr_stale.clear()
+                curr_stale.update(merged_stale)
             return
 
         if node.type_name == "expression_statement":
@@ -2206,6 +2352,8 @@ def _scan_ast_tree_sitter(
                     curr_freed,
                     stmt_end_line=node.end_line,
                     following_stmts=following_stmts,
+                    guard_ids=curr_guard_ids,
+                    stale_guards_by_ptr=curr_stale,
                 )
                 return
 
@@ -2213,6 +2361,7 @@ def _scan_ast_tree_sitter(
             if node.children:
                 lhs_norm = re.sub(r'\s+', '', node.children[0].text.strip())
                 curr_freed.discard(lhs_norm)
+                curr_stale.pop(lhs_norm, None)
             realloc_info = _extract_realloc_self_assign(node)
             if realloc_info is not None:
                 ptr_expr, r_args = realloc_info
@@ -2405,13 +2554,57 @@ def _scan_ast_tree_sitter(
                                         "buffer_size": buf_size,
                                         "message": f"Missing explicit null-terminator after strncpy() on '{dest_ident}' (CWE-170 / STR32-C).",
                                     })
+            elif callee in ("snprintf", "vsnprintf") and len(args) >= 2:
+                raw_target = args[0].strip() if args else None
+                size_val = _resolve_size_token(args[1].strip(), macros)
+                if raw_target and size_val is not None:
+                    if curr_func_text:
+                        rel_line = max(1, node.start_line - curr_func_start + 1)
+                        scoped_buffers, scoped_aliases = _extract_function_buffers_and_aliases(
+                            curr_func_text,
+                            macros,
+                            base_buffers=global_buffers,
+                            max_rel_line=rel_line,
+                        )
+                    else:
+                        scoped_buffers, scoped_aliases = curr_buffers, {}
+                    dest_ident, buf_size = _lookup_dest_buffer(
+                        raw_target,
+                        scoped_buffers,
+                        struct_fields,
+                        scoped_aliases,
+                        struct_fields_by_type=struct_fields_by_type,
+                        struct_var_types=curr_var_types,
+                    )
+                    if buf_size is not None and size_val > buf_size:
+                        cwe = "CWE-120"
+                        if not cwe_filter or cwe_filter.upper() in (cwe, "ALL"):
+                            if node.start_line not in seen_lines:
+                                seen_lines.add(node.start_line)
+                                findings.append({
+                                    "line": node.start_line,
+                                    "end_line": call_end_line,
+                                    "start_col": node.start_col,
+                                    "end_col": node.end_col,
+                                    "function": curr_func,
+                                    "sink_name": callee,
+                                    "cwe": cwe,
+                                    "code": node.text.strip(),
+                                    "args": args,
+                                    "buffer_var": dest_ident,
+                                    "buffer_size": buf_size,
+                                    "message": f"{callee}() size bound ({size_val}) exceeds buffer '{dest_ident}' capacity ({buf_size}) ({cwe}).",
+                                })
             elif callee == "free" and len(args) == 1:
                 ptr_raw = args[0].strip()
                 ptr_norm = re.sub(r'\s+', '', ptr_raw)
                 if ptr_norm:
+                    stale_ids = curr_stale.get(ptr_norm, set())
                     non_null_ptrs: Set[str] = set()
-                    for g_cond, g_early in guard_conds:
-                        non_null_ptrs |= _extract_non_null_guarded_ptrs(g_cond, g_early)
+                    for g_idx, (g_cond, g_early) in enumerate(guard_conds):
+                        gid = curr_guard_ids[g_idx] if g_idx < len(curr_guard_ids) else -1
+                        if gid not in stale_ids:
+                            non_null_ptrs |= _extract_non_null_guarded_ptrs(g_cond, g_early)
                     if ptr_norm in curr_freed and ptr_norm not in non_null_ptrs:
                         cwe = "CWE-415"
                         if not cwe_filter or cwe_filter.upper() in (cwe, "ALL"):
@@ -2432,6 +2625,7 @@ def _scan_ast_tree_sitter(
                                     "message": f"Potential CWE-415 double-free on '{ptr_raw}' without NULL guard or reset.",
                                 })
                     curr_freed.add(ptr_norm)
+                    curr_stale.setdefault(ptr_norm, set()).update(curr_guard_ids)
             elif callee in ("malloc", "calloc"):
                 cwe190_info = _extract_cwe190_info(callee, args, macros)
                 if cwe190_info and not _is_cwe190_guard_condition(cwe190_guards, cwe190_info):
@@ -2497,6 +2691,7 @@ def _scan_ast_tree_sitter(
         if node.type_name == "compound_statement":
             block_guards = list(guard_conds)
             block_cwe190_guards = list(cwe190_guards)
+            block_guard_ids = list(curr_guard_ids)
             stmt_children = [c for c in node.children if c.type_name not in ("{", "}", "comment")]
             stmt_pos = 0
             for child in node.children:
@@ -2515,6 +2710,8 @@ def _scan_ast_tree_sitter(
                     curr_var_types,
                     curr_freed,
                     following_stmts=next_stmts,
+                    guard_ids=block_guard_ids,
+                    stale_guards_by_ptr=curr_stale,
                 )
                 if child.type_name == "if_statement":
                     has_early_exit = any(kw in child.text for kw in ("return", "exit(", "abort("))
@@ -2523,10 +2720,11 @@ def _scan_ast_tree_sitter(
                         if cond_child:
                             block_guards.append((cond_child.text, True))
                             block_cwe190_guards.append((cond_child.text, True))
+                            block_guard_ids.append(_next_guard_id())
             return
 
         for child in node.children:
-            walk(child, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, curr_freed)
+            walk(child, curr_func, curr_buffers, guard_conds, cwe190_guards, curr_func_start, curr_func_text, curr_var_types, curr_freed, guard_ids=curr_guard_ids, stale_guards_by_ptr=curr_stale)
 
     walk(root, "<global>", dict(global_buffers), [], [], 1, "", dict(global_var_types), set())
     findings.sort(key=lambda item: item["line"])

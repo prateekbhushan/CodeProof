@@ -17,6 +17,7 @@ from verifier.taint_tracer import (
     _lookup_dest_buffer,
     _resolve_strncpy_copy_len,
     _split_c_args,
+    _strip_simple_ptr_cast,
     inspect_legacy_c_signature,
     resolve_buffer_capacity,
     UNSAFE_CWE120_SINKS,
@@ -229,7 +230,7 @@ def _extract_sink_call_span_at_line(
 ) -> Tuple[Optional[str], List[str], Optional[int], Optional[int]]:
     """Extracts (sink_name, args, start_line, end_line) for the unsafe call at/spanning sink_line."""
     lines = code.splitlines()
-    sink_names = UNSAFE_CWE120_SINKS | {"printf", "fprintf", "malloc", "calloc", "strncpy", "free", "realloc"}
+    sink_names = UNSAFE_CWE120_SINKS | {"printf", "fprintf", "malloc", "calloc", "strncpy", "free", "realloc", "snprintf", "vsnprintf"}
     pattern = re.compile(r'\b(' + "|".join(sorted(sink_names)) + r')\s*\(')
 
     if sink_line is not None:
@@ -373,12 +374,31 @@ def _collect_cwe190_guard_clauses(expr: str, max_const: str, clauses: List[str])
     return s
 
 
+def _extract_signed_int_vars(func_code: str) -> set:
+    """Extracts variable/parameter names declared with signed integer types inside a function."""
+    signed_vars = set()
+    if not func_code:
+        return signed_vars
+    decl_re = re.compile(
+        r'\b(?:signed\s+)?(int|short|long(?:\s+long)?|int8_t|int16_t|int32_t|int64_t|ssize_t|ptrdiff_t)\s+([A-Za-z_]\w*)\b'
+    )
+    for m in decl_re.finditer(func_code):
+        prefix_start = max(0, m.start() - 12)
+        if "unsigned" in func_code[prefix_start:m.start()]:
+            continue
+        vname = m.group(2)
+        if vname not in ("main", "return", "sizeof", "if", "for", "while", "switch"):
+            signed_vars.add(vname)
+    return signed_vars
+
+
 def _synthesize_cwe190_patch(
     code: str,
     orig_stmt: Optional[str],
     sink_name: str,
     args: List[str],
     ret_stmt: str,
+    func_code: Optional[str] = None,
 ) -> Optional[str]:
     """Builds a deterministic pre-allocation overflow guard for malloc/calloc."""
     if not orig_stmt:
@@ -400,6 +420,15 @@ def _synthesize_cwe190_patch(
         return res
 
     clauses: List[str] = []
+    signed_vars = _extract_signed_int_vars(func_code or "")
+    referenced_signed: List[str] = []
+    for arg in args:
+        for tok in re.findall(r'\b[A-Za-z_]\w*\b', _rewrite_sizeof_star(arg)):
+            if tok in signed_vars and tok not in referenced_signed:
+                referenced_signed.append(tok)
+    for sv in referenced_signed:
+        clauses.append(f"{sv} < 0")
+
     if sink_name == "malloc" and len(args) == 1:
         _collect_cwe190_guard_clauses(_rewrite_sizeof_star(args[0]), max_const, clauses)
     elif sink_name == "calloc" and len(args) == 2:
@@ -416,6 +445,14 @@ def _synthesize_cwe190_patch(
 
     if not clauses:
         return None
+
+    # Cast signed identifiers inside SIZE_MAX division clauses to avoid -Wsign-compare warnings
+    if referenced_signed:
+        signed_pat = re.compile(r'\b(' + "|".join(re.escape(v) for v in referenced_signed) + r')\b')
+        clauses = [
+            signed_pat.sub(r'(size_t)\1', c) if (max_const in c) else c
+            for c in clauses
+        ]
 
     guard_cond = " || ".join(clauses)
     return (
@@ -648,7 +685,7 @@ def pure_python_cfg_fallback_generator(
 
     # CWE-190 Integer overflow remediation for malloc/calloc
     if sink_name in ("malloc", "calloc") and cwe.upper() in ("CWE-190", "ALL"):
-        cwe190_patch = _synthesize_cwe190_patch(code, orig_stmt, sink_name, args, ret_stmt)
+        cwe190_patch = _synthesize_cwe190_patch(code, orig_stmt, sink_name, args, ret_stmt, func_code=func_code)
         if cwe190_patch:
             return cwe190_patch
 
@@ -682,14 +719,19 @@ def pure_python_cfg_fallback_generator(
             return bounded_scanf or orig_stmt or f"/* Unresolvable scanf buffer capacity */"
 
         dest_raw = args[0].strip()
-        dest_match = re.match(r'^([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?(?:\s*\[\s*[^\[\]]+\s*\])?)$', dest_raw)
-        dest_expr = dest_match.group(1) if dest_match else None
+        dest_unwrapped = _strip_simple_ptr_cast(dest_raw)
+        dest_match = re.match(
+            r'^([A-Za-z_]\w*(?:\s*\[\s*[^\[\]]+\s*\])?(?:(?:->|\.)[A-Za-z_]\w*(?:\s*\[\s*[^\[\]]+\s*\])?)*)$',
+            dest_unwrapped,
+        )
+        dest_expr = dest_raw if dest_match else None
+        dest_lvalue = dest_match.group(1) if dest_match else None
 
-        if dest_expr is None or dest_expr == "NULL":
+        if dest_expr is None or dest_lvalue is None or dest_lvalue == "NULL":
             return orig_stmt or f"/* Unresolvable destination buffer for {sink_name} */"
 
         buf_size = _resolve_target_capacity(
-            dest_expr,
+            dest_lvalue,
             func_buffers,
             struct_fields,
             func_aliases,
@@ -706,23 +748,23 @@ def pure_python_cfg_fallback_generator(
             include_dirs=include_dirs,
         )
         if buf_size is None:
-            return orig_stmt or f"/* Unknown buffer capacity for {dest_expr} in {sink_name} */"
+            return orig_stmt or f"/* Unknown buffer capacity for {dest_lvalue} in {sink_name} */"
 
         if sink_name == "strncpy" and len(args) >= 3 and cwe.upper() in ("CWE-170", "ALL"):
             src_var = args[1].strip()
             n_expr = args[2].strip()
-            copy_len = _resolve_strncpy_copy_len(n_expr, dest_expr, buf_size, macros)
+            copy_len = _resolve_strncpy_copy_len(n_expr, dest_lvalue, buf_size, macros)
             if copy_len is not None and buf_size > 0:
                 if copy_len >= buf_size:
                     term_idx = buf_size - 1
                     return (
                         f"strncpy({dest_expr}, {src_var}, {term_idx});\n"
-                        f"{dest_expr}[{term_idx}] = '\\0';"
+                        f"{dest_lvalue}[{term_idx}] = '\\0';"
                     )
                 term_idx = copy_len - 1
                 return (
                     f"strncpy({dest_expr}, {src_var}, {n_expr});\n"
-                    f"{dest_expr}[{term_idx}] = '\\0';"
+                    f"{dest_lvalue}[{term_idx}] = '\\0';"
                 )
 
         if sink_name in ("strcpy", "wcscpy") and len(args) >= 2:
@@ -769,6 +811,13 @@ def pure_python_cfg_fallback_generator(
         if sink_name == "sprintf" and len(args) >= 2:
             rest = ", ".join(args[1:])
             return f"snprintf({dest_expr}, {buf_size}, {rest});"
+
+        if sink_name == "snprintf" and len(args) >= 3:
+            rest = ", ".join(args[2:])
+            return f"snprintf({dest_expr}, {buf_size}, {rest});"
+
+        if sink_name == "vsnprintf" and len(args) >= 4:
+            return f"vsnprintf({dest_expr}, {buf_size}, {args[2].strip()}, {args[3].strip()});"
 
         if sink_name == "vsprintf" and len(args) >= 3:
             return f"vsnprintf({dest_expr}, {buf_size}, {args[1].strip()}, {args[2].strip()});"

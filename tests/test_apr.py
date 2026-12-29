@@ -2714,3 +2714,205 @@ void safe_copy(const char *u) {
     assert payload["summary"]["compile_passed_count"] == 2
     assert payload["summary"]["compile_failed_count"] == 0
     assert payload["summary"]["compile_unavailable_count"] == 0
+
+
+def test_nested_struct_and_indexed_member_header_repair(tmp_path):
+    inc_dir = tmp_path / "include"
+    inc_dir.mkdir()
+    (inc_dir / "base.h").write_text("#define BASE_LEN 20\n#define PAD 4\n", encoding="utf-8")
+    (inc_dir / "types.h").write_text(
+        '#include "base.h"\n'
+        "#define NAME_LEN ((BASE_LEN * 2) - PAD)\n"
+        "#define LABEL_LEN ((BASE_LEN / 2) + 8)\n"
+        "typedef struct { char name[NAME_LEN]; } Config;\n"
+        "typedef struct { int id; Config cfg; } Context;\n"
+        "typedef struct { int k; char label[LABEL_LEN]; } Entry;\n",
+        encoding="utf-8",
+    )
+    c_file = tmp_path / "nested.c"
+    c_file.write_text(
+        '#include <stdio.h>\n#include <string.h>\n#include "types.h"\n'
+        "void f(Context *ctx, const char *s) {\n    strcpy(ctx->cfg.name, s);\n}\n"
+        'void g(Entry *tbl, int i, const char *lbl) {\n    sprintf(tbl[i].label, "%s", lbl);\n}\n',
+        encoding="utf-8",
+    )
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "nested.diff"),
+        skip_dynamic=True,
+        include_dirs=[str(inc_dir)],
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 2
+    assert res["skipped_count"] == 0
+    assert "if (strlen(s) < 36)" in res["patched_code"]
+    assert 'snprintf(tbl[i].label, 18, "%s", lbl);' in res["patched_code"]
+
+
+def test_multidecl_and_explicit_ptr_cast_repair(tmp_path):
+    c_file = tmp_path / "multidecl.c"
+    c_file.write_text(
+        "#include <stdio.h>\n#include <string.h>\n"
+        "void copy_cast(const char *src) {\n"
+        "    char a[16], b[32];\n"
+        "    strcpy((char *)a, src);\n"
+        '    sprintf((char *)b, "%s", src);\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "multidecl.diff"),
+        skip_dynamic=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 2
+    assert res["skipped_count"] == 0
+    assert "if (strlen(src) < 16)" in res["patched_code"]
+    assert "strcpy((char *)a, src);" in res["patched_code"]
+    assert 'snprintf((char *)b, 32, "%s", src);' in res["patched_code"]
+
+
+def test_branch_double_free_after_null_check_and_safe_else(tmp_path):
+    code = """#include <stdlib.h>
+
+void branch_df(int flag) {
+    char *p = (char *)malloc(32);
+    if (!p) {
+        return;
+    }
+    if (flag) {
+        free(p);
+    }
+    free(p);
+}
+
+void safe_else_free(int flag) {
+    char *p = (char *)malloc(32);
+    if (!p) {
+        return;
+    }
+    if (flag) {
+        free(p);
+    } else {
+        free(p);
+    }
+}
+"""
+    c_file = tmp_path / "branch_df.c"
+    c_file.write_text(code, encoding="utf-8")
+    findings = scan_vulnerabilities(code, file_path=str(c_file))
+    assert len(findings) == 1
+    assert findings[0]["function"] == "branch_df"
+    assert findings[0]["cwe"] == "CWE-415"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "branch_df.diff"),
+        skip_dynamic=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert "if (p != NULL)" in res["patched_code"]
+    assert "p = NULL;" in res["patched_code"]
+
+
+def test_snprintf_overbound_detection_and_repair(tmp_path):
+    code = """#include <stdio.h>
+
+void too_big(const char *s) {
+    char small[16];
+    snprintf(small, 64, "%s", s);
+}
+
+void ok_bound(const char *s) {
+    char ok[16];
+    snprintf(ok, sizeof(ok), "%s", s);
+}
+"""
+    c_file = tmp_path / "snprintf_bound.c"
+    c_file.write_text(code, encoding="utf-8")
+    findings = scan_vulnerabilities(code, file_path=str(c_file))
+    assert len(findings) == 1
+    assert findings[0]["function"] == "too_big"
+    assert findings[0]["sink_name"] == "snprintf"
+
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "snprintf_bound.diff"),
+        skip_dynamic=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert 'snprintf(small, 16, "%s", s);' in res["patched_code"]
+    assert 'snprintf(ok, sizeof(ok), "%s", s);' in res["patched_code"]
+
+
+def test_cwe190_signed_operand_negative_check_and_cast(tmp_path):
+    c_file = tmp_path / "signed_mul.c"
+    c_file.write_text(
+        "#include <stdint.h>\n#include <stdlib.h>\n"
+        "int *alloc_signed(int count, int elem_sz) {\n"
+        "    int *buf = (int *)malloc(count * elem_sz);\n"
+        "    return buf;\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    res = run_multi_sink_apr_engine(
+        file_path=str(c_file),
+        output_path=str(tmp_path / "signed_mul.diff"),
+        skip_dynamic=True,
+    )
+    assert res["success"] is True
+    assert res["verified_count"] == 1
+    assert "count < 0" in res["patched_code"]
+    assert "elem_sz < 0" in res["patched_code"]
+    assert "(size_t)count > SIZE_MAX / (size_t)elem_sz" in res["patched_code"]
+
+
+def test_sizeof_ptr_trap_and_comment_string_decoys_untouched(tmp_path):
+    trap_code = """#include <string.h>
+
+void unknown_dst(char *dst, const char *src) {
+    strcpy(dst, src);
+}
+"""
+    decoy_code = """#include <stdio.h>
+#include <string.h>
+
+static void my_strcpy_log(const char *m) { puts(m); }
+
+void decoys(const char *src) {
+    char buf[32];
+    /* strcpy(buf, src); */
+    // sprintf(buf, "%s", src);
+    const char *s = "strcpy(buf, src)";
+    my_strcpy_log(s);
+    if (strlen(src) < sizeof(buf)) {
+        strcpy(buf, src);
+    }
+    snprintf(buf, sizeof(buf), "%s", src);
+}
+"""
+    trap_file = tmp_path / "trap.c"
+    decoy_file = tmp_path / "decoy.c"
+    trap_file.write_text(trap_code, encoding="utf-8")
+    decoy_file.write_text(decoy_code, encoding="utf-8")
+
+    trap_res = run_multi_sink_apr_engine(
+        file_path=str(trap_file),
+        output_path=str(tmp_path / "trap.diff"),
+        skip_dynamic=True,
+    )
+    assert trap_res["verified_count"] == 0
+    assert trap_res["skipped_count"] == 1
+    assert "sizeof(dst)" not in trap_res["patched_code"]
+    assert trap_res["patched_code"] == trap_code
+
+    decoy_res = run_multi_sink_apr_engine(
+        file_path=str(decoy_file),
+        output_path=str(tmp_path / "decoy.diff"),
+        skip_dynamic=True,
+    )
+    assert decoy_res["total_detected"] == 0
+    assert decoy_res["patched_code"] == decoy_code
