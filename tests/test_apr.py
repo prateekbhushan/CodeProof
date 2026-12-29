@@ -2916,3 +2916,34 @@ void decoys(const char *src) {
     )
     assert decoy_res["total_detected"] == 0
     assert decoy_res["patched_code"] == decoy_code
+
+
+def test_cli_c_no_prompt_leaves_original_untouched(tmp_path):
+    code = """#include <stdio.h>
+#include <string.h>
+
+void greet(const char *user) {
+    char buf[16];
+    strcpy(buf, user);
+}
+"""
+    src = tmp_path / "no_prompt.c"
+    src.write_text(code, encoding="utf-8")
+    diff_out = tmp_path / "no_prompt.diff"
+    fixed_out = tmp_path / "no_prompt_fixed.c"
+
+    runner = CliRunner()
+    res = runner.invoke(
+        cli_main,
+        [
+            "-f", str(src),
+            "-o", str(diff_out),
+            "--repaired-out", str(fixed_out),
+            "--skip-dynamic",
+            "--no-prompt",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "Overwrite original file" not in res.output
+    assert src.read_text(encoding="utf-8") == code
+    assert "if (strlen(user) < 16)" in fixed_out.read_text(encoding="utf-8")

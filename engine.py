@@ -882,19 +882,38 @@ def write_json_audit_report(
     return payload
 
 
-def discover_c_files(
+def discover_source_files(
     dir_path: str,
+    lang: str = "c",
     ignored_dirs: Optional[Set[str]] = None,
 ) -> List[str]:
-    """Recursively collects `.c` files under `dir_path`, skipping VCS/build directories."""
+    """Recursively collects `.c` and/or `.py` files under `dir_path`, skipping VCS/build directories."""
+    norm_lang = (lang or "c").strip().lower()
+    if norm_lang == "c":
+        exts = {".c"}
+    elif norm_lang == "python":
+        exts = {".py"}
+    elif norm_lang == "auto":
+        exts = {".c", ".py"}
+    else:
+        raise ValueError(f"Unsupported language '{lang}'. Expected one of: auto, c, python.")
+
     skip = ignored_dirs if ignored_dirs is not None else IGNORED_SCAN_DIRS
     found: List[str] = []
     for root, dirnames, filenames in os.walk(dir_path):
         dirnames[:] = sorted(d for d in dirnames if d not in skip)
         for fname in sorted(filenames):
-            if os.path.splitext(fname)[1] == ".c":
+            if os.path.splitext(fname)[1].lower() in exts:
                 found.append(os.path.abspath(os.path.join(root, fname)))
     return found
+
+
+def discover_c_files(
+    dir_path: str,
+    ignored_dirs: Optional[Set[str]] = None,
+) -> List[str]:
+    """Recursively collects `.c` files under `dir_path`, skipping VCS/build directories."""
+    return discover_source_files(dir_path, lang="c", ignored_dirs=ignored_dirs)
 
 
 def run_directory_apr_engine(
@@ -907,12 +926,15 @@ def run_directory_apr_engine(
     include_dirs: Optional[Sequence[str]] = None,
     ignored_dirs: Optional[Set[str]] = None,
     compile_check: bool = False,
+    lang: Optional[str] = None,
+    extra_flags: Optional[Sequence[str]] = None,
+    target_py_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Batch directory APR orchestrator:
-      - Recursively walks `.c` files while skipping build/VCS directories.
-      - Runs the multi-sink APR engine per file non-destructively.
-      - Writes repaired `.c` files (and diffs) under `out_dir` preserving relative paths.
+      - Recursively walks source files while skipping build/VCS directories.
+      - Defaults to `.c` files only (`lang='c'`) unless `lang='auto'` or `lang='python'`.
+      - Writes repaired files (and diffs) under `out_dir` preserving relative paths.
       - Never overwrites original source files.
     """
     use_skip_dynamic = skip_dynamic or mock
@@ -922,6 +944,12 @@ def run_directory_apr_engine(
             "mode": "dir",
             "error": f"Target directory does not exist or is not a directory: {dir_path}",
         }
+
+    eff_lang = (lang or "c").strip().lower()
+    try:
+        src_files = discover_source_files(os.path.abspath(dir_path), lang=eff_lang, ignored_dirs=ignored_dirs)
+    except ValueError as e:
+        return {"success": False, "mode": "dir", "error": str(e)}
 
     abs_dir = os.path.abspath(dir_path)
     eff_include_dirs = [os.path.abspath(d) for d in (include_dirs or []) if d]
@@ -942,8 +970,9 @@ def run_directory_apr_engine(
     if explicit_out_dir:
         os.makedirs(eff_out_dir, exist_ok=True)
 
-    c_files = discover_c_files(abs_dir, ignored_dirs=ignored_dirs)
-    logger.info(f"Batch directory scan discovered {len(c_files)} .c file(s) in {abs_dir}")
+    logger.info(f"Batch directory scan discovered {len(src_files)} source file(s) in {abs_dir} (lang={eff_lang})")
+
+    from adapters import get_adapter
 
     file_summaries: List[Dict[str, Any]] = []
     all_sinks: List[Dict[str, Any]] = []
@@ -960,21 +989,38 @@ def run_directory_apr_engine(
     compile_unavailable_count = 0
 
     with tempfile.TemporaryDirectory(prefix="codeproof_dir_") as tmp_diffs:
-        for idx, c_file in enumerate(c_files):
-            rel_path = os.path.relpath(c_file, abs_dir)
+        for idx, src_file in enumerate(src_files):
+            rel_path = os.path.relpath(src_file, abs_dir)
             tmp_diff_path = os.path.join(tmp_diffs, f"file_{idx}.diff")
+            is_py = os.path.splitext(src_file)[1].lower() == ".py"
 
-            file_res = run_multi_sink_apr_engine(
-                file_path=c_file,
-                cwe=cwe,
-                output_path=tmp_diff_path,
-                max_retries=max_retries,
-                skip_dynamic=skip_dynamic,
-                mock=mock,
-                save_fixed=False,
-                include_dirs=eff_include_dirs,
-                compile_check=compile_check,
-            )
+            if is_py:
+                py_adapter = get_adapter(src_file, explicit_lang="python")
+                file_res = py_adapter.run(
+                    file_path=src_file,
+                    sink_line=None,
+                    cwe=cwe,
+                    output_path=tmp_diff_path,
+                    skip_dynamic=skip_dynamic,
+                    mock=mock,
+                    save_fixed=False,
+                    target_py_version=target_py_version,
+                )
+                if compile_check:
+                    file_res.setdefault("compile_status", "UNAVAILABLE")
+            else:
+                file_res = run_multi_sink_apr_engine(
+                    file_path=src_file,
+                    cwe=cwe,
+                    output_path=tmp_diff_path,
+                    max_retries=max_retries,
+                    skip_dynamic=skip_dynamic,
+                    mock=mock,
+                    save_fixed=False,
+                    include_dirs=eff_include_dirs,
+                    compile_check=compile_check,
+                    extra_flags=extra_flags,
+                )
 
             f_detected = int(file_res.get("total_detected", 0))
             f_verified = int(file_res.get("verified_count", 0))
@@ -998,11 +1044,11 @@ def run_directory_apr_engine(
             written_fixed_path: Optional[str] = None
             written_diff_path: Optional[str] = None
             if f_verified > 0 and f_compile_status != "COMPILE_FAILED" and diff_text.strip() and patched_code:
-                dest_c = os.path.join(eff_out_dir, rel_path)
-                dest_diff = dest_c + ".diff"
-                _write_text_file(dest_c, patched_code)
+                dest_src = os.path.join(eff_out_dir, rel_path)
+                dest_diff = dest_src + ".diff"
+                _write_text_file(dest_src, patched_code)
                 _write_text_file(dest_diff, diff_text)
-                written_fixed_path = dest_c
+                written_fixed_path = dest_src
                 written_diff_path = dest_diff
                 files_repaired += 1
 
@@ -1025,7 +1071,7 @@ def run_directory_apr_engine(
 
             f_entry: Dict[str, Any] = {
                 "file": rel_path,
-                "source_path": c_file,
+                "source_path": src_file,
                 "fixed_output_path": written_fixed_path,
                 "diff_output_path": written_diff_path,
                 "success": f_success,
@@ -1047,7 +1093,7 @@ def run_directory_apr_engine(
         "target_dir": abs_dir,
         "out_dir": eff_out_dir,
         "include_dirs": eff_include_dirs,
-        "files_scanned": len(c_files),
+        "files_scanned": len(src_files),
         "files_repaired": files_repaired,
         "files_clean": files_clean,
         "total_detected": total_detected,
@@ -1097,6 +1143,7 @@ def run_multi_sink_apr_engine(
     fixed_output_path: Optional[str] = None,
     include_dirs: Optional[Sequence[str]] = None,
     compile_check: bool = False,
+    extra_flags: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """
     Full-file multi-sink APR orchestrator:
@@ -1277,6 +1324,7 @@ def run_multi_sink_apr_engine(
             file_path,
             working_code,
             include_dirs=eff_include_dirs,
+            extra_flags=extra_flags,
         )
         if compile_result["compile_status"] == "COMPILE_FAILED":
             overall_success = False
@@ -1330,6 +1378,8 @@ def run_apr_engine(
     lang: Optional[str] = None,
     include_dirs: Optional[Sequence[str]] = None,
     compile_check: bool = False,
+    extra_flags: Optional[Sequence[str]] = None,
+    target_py_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Closed-loop 4-stage neuro-symbolic APR orchestrator:
@@ -1339,8 +1389,9 @@ def run_apr_engine(
     """
     from adapters import get_adapter
 
+    norm_lang = None if (lang and lang.strip().lower() == "auto") else lang
     try:
-        adapter = get_adapter(file_path, explicit_lang=lang)
+        adapter = get_adapter(file_path, explicit_lang=norm_lang)
     except ValueError as e:
         return {"success": False, "error": str(e)}
 
@@ -1354,6 +1405,7 @@ def run_apr_engine(
             mock=mock,
             save_fixed=save_fixed,
             fixed_output_path=fixed_output_path,
+            target_py_version=target_py_version,
         )
 
     if sink_line is None:
@@ -1368,6 +1420,7 @@ def run_apr_engine(
             fixed_output_path=fixed_output_path,
             include_dirs=include_dirs,
             compile_check=compile_check,
+            extra_flags=extra_flags,
         )
 
     use_skip_dynamic = skip_dynamic or mock
@@ -1445,6 +1498,7 @@ def run_apr_engine(
                     file_path,
                     patched_code,
                     include_dirs=eff_include_dirs,
+                    extra_flags=extra_flags,
                 )
                 if compile_result["compile_status"] == "COMPILE_FAILED":
                     single_success = False

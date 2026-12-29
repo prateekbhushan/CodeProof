@@ -23,6 +23,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 
 from adapters import get_adapter
+from cli.wizard import run_fix_wizard
 from engine import (
     run_apr_engine,
     run_directory_apr_engine,
@@ -118,7 +119,20 @@ def _confirm_and_apply_overwrite(
     return False
 
 
-@click.command(name="codeproof")
+class _CodeProofGroup(click.Group):
+    """Allows `codeproof fix <path>` alongside legacy flag-only `codeproof -f/--dir ...` invocations."""
+
+    def parse_args(self, ctx, args):
+        if args and args[0] == "fix":
+            return super().parse_args(ctx, args)
+        return click.Command.parse_args(self, ctx, args)
+
+    def format_usage(self, ctx, formatter):
+        formatter.write_usage(ctx.command_path, "[OPTIONS] | fix <PATH>")
+
+
+@click.group(name="codeproof", cls=_CodeProofGroup, invoke_without_command=True)
+@click.pass_context
 @click.option(
     "--file", "-f",
     required=False,
@@ -131,7 +145,7 @@ def _confirm_and_apply_overwrite(
     required=False,
     default=None,
     type=click.Path(path_type=str),
-    help="Directory to recursively scan for .c files (mutually exclusive with -f)."
+    help="Directory to recursively scan for source files (mutually exclusive with -f)."
 )
 @click.option(
     "--out-dir",
@@ -198,10 +212,16 @@ def _confirm_and_apply_overwrite(
     help="Automatically overwrite the original source file with verified repairs without prompting."
 )
 @click.option(
+    "--no-prompt",
+    is_flag=True,
+    default=False,
+    help="Disable interactive [y/N] overwrite prompt and leave the original file untouched (IDE/CI mode)."
+)
+@click.option(
     "--lang", "-l",
     required=False,
     default=None,
-    help="Source language adapter (default: auto-detect from extension, fallback 'c')."
+    help="Source language adapter: auto|c|python (default: auto-detect on -f, 'c' on --dir)."
 )
 @click.option(
     "--preview-diff", "--editor-diff",
@@ -230,6 +250,7 @@ def _confirm_and_apply_overwrite(
     help="Run real compiler syntax/warning regression gate (clang/gcc -fsyntax-only -Wall -Wextra)."
 )
 def main(
+    ctx: click.Context,
     file: Optional[str],
     target_dir: Optional[str],
     out_dir: Optional[str],
@@ -242,6 +263,7 @@ def main(
     skip_dynamic: bool,
     mock: bool,
     yes: bool,
+    no_prompt: bool,
     lang: Optional[str],
     preview_diff: bool,
     report_md: Optional[str],
@@ -251,6 +273,9 @@ def main(
     """
     CodeProof: End-to-end AST-guided neuro-symbolic Automated Program Repair (APR) CLI framework.
     """
+    if ctx.invoked_subcommand is not None:
+        return
+
     # Header Banner
     header_text = Text()
     header_text.append("CodeProof APR Framework\n", style="bold cyan")
@@ -311,6 +336,7 @@ def main(
                     mock=mock,
                     include_dirs=eff_include_dirs,
                     compile_check=compile_check,
+                    lang=lang,
                 )
             except Exception as e:
                 console.print(Panel(f"Engine crash: {e}", title="Fatal Error", border_style="red"))
@@ -392,8 +418,9 @@ def main(
         console.print(Panel(f"Target path is not a regular file: {file}", title="[Invalid Input]", border_style="red"))
         sys.exit(1)
 
+    norm_lang = None if (lang and lang.strip().lower() == "auto") else lang
     try:
-        adapter = get_adapter(file, explicit_lang=lang)
+        adapter = get_adapter(file, explicit_lang=norm_lang)
     except ValueError as e:
         console.print(Panel(str(e), title="[Invalid Language]", border_style="red"))
         sys.exit(1)
@@ -542,13 +569,16 @@ def main(
             ))
 
         if results.get("success") and verified_count > 0 and diff_text.strip() and results.get("patched_code"):
-            _confirm_and_apply_overwrite(
-                file,
-                results["patched_code"],
-                auto_approve=yes,
-                preview_diff=preview_diff,
-                fixed_output_path=results.get("fixed_output_path"),
-            )
+            if no_prompt:
+                console.print(f"[yellow]--no-prompt set; skipping overwrite of original file:[/yellow] {os.path.abspath(file)}")
+            else:
+                _confirm_and_apply_overwrite(
+                    file,
+                    results["patched_code"],
+                    auto_approve=yes,
+                    preview_diff=preview_diff,
+                    fixed_output_path=results.get("fixed_output_path"),
+                )
 
         sys.exit(0 if results.get("success") else 1)
 
@@ -604,13 +634,16 @@ def main(
         console.print(verif_table)
 
         if (results.get("diff") or "").strip() and results.get("patched_code"):
-            _confirm_and_apply_overwrite(
-                file,
-                results["patched_code"],
-                auto_approve=yes,
-                preview_diff=preview_diff,
-                fixed_output_path=results.get("fixed_output_path"),
-            )
+            if no_prompt:
+                console.print(f"[yellow]--no-prompt set; skipping overwrite of original file:[/yellow] {os.path.abspath(file)}")
+            else:
+                _confirm_and_apply_overwrite(
+                    file,
+                    results["patched_code"],
+                    auto_approve=yes,
+                    preview_diff=preview_diff,
+                    fixed_output_path=results.get("fixed_output_path"),
+                )
 
         sys.exit(0)
     else:
@@ -632,6 +665,18 @@ def main(
             write_json_audit_report(json_out, file, results)
             console.print(f"[bold green]JSON Audit Report Exported To:[/bold green] [yellow]{os.path.abspath(json_out)}[/yellow]")
         sys.exit(1)
+
+
+@main.command(name="fix")
+@click.argument("path", type=click.Path(path_type=str))
+def fix_cmd(path: str):
+    """Interactive wizard to scan, stage, preview, and apply C/Python security repairs."""
+    header_text = Text()
+    header_text.append("CodeProof Interactive Fix Wizard\n", style="bold cyan")
+    header_text.append("Non-Destructive Staged Remediation", style="dim white")
+    console.print(Panel(header_text, title="[CodeProof Security Suite]", border_style="cyan"))
+    rc = run_fix_wizard(path, console=console)
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
