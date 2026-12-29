@@ -1,0 +1,76 @@
+{
+  "name": "codeproof-vscode",
+  "displayName": "CodeProof Security & Modernization",
+  "description": "Native VS Code diagnostics, hover proofs, and side-by-side diff Quick Fixes powered by CodeProof for C and Python (schema v1.1.0).",
+  "version": "1.2.0",
+  "publisher": "codeproof",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:c",
+    "onLanguage:python",
+    "onCommand:codeproof.scanFile",
+    "onCommand:codeproof.scanWorkspace",
+    "onCommand:codeproof.applyFix"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeproof.scanFile",
+        "title": "CodeProof: Scan Current File"
+      },
+      {
+        "command": "codeproof.scanWorkspace",
+        "title": "CodeProof: Scan Workspace"
+      },
+      {
+        "command": "codeproof.applyFix",
+        "title": "CodeProof: Apply Patch Preview"
+      }
+    ],
+    "configuration": {
+      "title": "CodeProof",
+      "properties": {
+        "codeproof.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the codeproof CLI executable. When empty, auto-detects workspace .venv/Scripts/codeproof.exe, .venv/bin/codeproof, or codeproof on PATH."
+        },
+        "codeproof.includeDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Additional local header search directories passed as repeatable -I flags for C scans."
+        },
+        "codeproof.compileCheck": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass --compile-check on C scans to gate patches with clang/gcc -fsyntax-only -Wall -Wextra (gracefully reports UNAVAILABLE when no compiler is installed)."
+        },
+        "codeproof.scanOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically scan C and Python files on save."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}
